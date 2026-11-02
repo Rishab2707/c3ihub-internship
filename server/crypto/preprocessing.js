@@ -4,10 +4,10 @@ import { createOnlineAndCallback } from './online-and.js';
 import { waitForDpfControl } from './dpf-control-store.js';
 import { waitForReadExchange } from './read-round-store.js';
 import { dealerTriplePool, createDuAtallahAndCallback, generateOtDuAtallahTriplePool } from './du-atallah.js';
-import { BLOCK_BITS } from '../../shared/block-format.js';
+import { BLOCK_BITS } from './block-config.js';
 
 export function componentId(id, component) {
-  const bytes = createHash('sha256').update(`DUORAM-COMPONENT-v13:${id}:${component}`).digest().subarray(0, 16);
+  const bytes = createHash('sha256').update(`DUORAM-COMPONENT-v15:${id}:${component}`).digest().subarray(0, 16);
   bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
   const hex = bytes.toString('hex');
   return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
@@ -61,7 +61,7 @@ export async function generatePreprocessedDpf(item, contexts, peerRequest, helpe
     item.writePool = await generateOtDuAtallahTriplePool(BLOCK_BITS, otMultiply);
   }
   const registered = await helperRequest('/internal/preprocess', {
-    id: item.id, key: item.helperKey, databaseSize, domainBits: item.domainBits,
+    id: item.id, key: item.helperKey, databaseSize, blockBits: BLOCK_BITS, domainBits: item.domainBits,
   });
   item.helperInstance = registered.dealerInstance;
   delete item.helperKey;

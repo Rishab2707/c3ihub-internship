@@ -1,9 +1,9 @@
 import { createCipheriv, randomBytes } from 'node:crypto';
-import { BLOCK_BYTES } from '../../shared/block-format.js';
+import { BLOCK_BYTES } from './block-config.js';
 
 const LABEL_BYTES = 16;
 const LABEL_BITS = LABEL_BYTES * 8;
-const KEY_VERSION = 4;
+const KEY_VERSION = 5;
 const PRG_KIND = 'aes128-fixed-key-davies-meyer-v1';
 // Block128(high, low) in prg.cpp has little-endian low/high uint64 lanes.
 // This is a public PRG parameter, not a server secret or an encryption key
@@ -165,7 +165,7 @@ export async function generateDuoramDpfShare({
   // Joint generation already visits and corrects every leaf. Preprocessing
   // may retain these local leaves instead of repeating all PRG expansions.
   if (onEvaluation) onEvaluation(leafEvaluation(labels, flags));
-  return { version: KEY_VERSION, kind: 'duoram-dpf', prg: PRG_KIND, party, domainBits, root: root.toString('hex'), corrections };
+  return { version: KEY_VERSION, kind: 'duoram-dpf', prg: PRG_KIND, party, domainBits, outputBits: BLOCK_BYTES * 8, root: root.toString('hex'), corrections };
 }
 
 // Output conversion is separate from the tree PRG. Equal off-target seeds
@@ -187,7 +187,7 @@ function leafEvaluation(labels, flags) {
 }
 
 function validateKey(key) {
-  if (!key || key.version !== KEY_VERSION || key.kind !== 'duoram-dpf' || key.prg !== PRG_KIND ||
+  if (!key || key.outputBits !== BLOCK_BYTES * 8 || key.version !== KEY_VERSION || key.kind !== 'duoram-dpf' || key.prg !== PRG_KIND ||
       (key.party !== 0 && key.party !== 1) || !Number.isInteger(key.domainBits) ||
       key.domainBits < 1 || key.domainBits > 20 || !Array.isArray(key.corrections) || key.corrections.length !== key.domainBits) {
     throw new TypeError('Malformed DUORAM DPF key share');

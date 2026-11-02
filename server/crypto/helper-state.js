@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { evaluateDuoramDpfValues } from './duoram-dpf.js';
-import { BLOCK_BYTES, isBlockHex } from '../../shared/block-format.js';
+import { BLOCK_BYTES, BLOCK_BITS, PREPROCESSING_CAPACITY, isBlockHex } from './block-config.js';
 
 export function createHelperState(size) {
   const domainBits = Math.max(1, Math.ceil(Math.log2(size)));
@@ -37,12 +37,12 @@ export function createHelperState(size) {
   }
   return async function handle(path, body, party) {
     if (path === '/internal/preprocess') {
-      if (body.databaseSize !== size || body.domainBits !== domainBits || body.key?.party !== party || body.key?.domainBits !== domainBits) {
+      if (body.databaseSize !== size || body.blockBits !== BLOCK_BITS || body.domainBits !== domainBits || body.key?.party !== party || body.key?.domainBits !== domainBits) {
         throw new Error('Helper preprocessing configuration mismatch');
       }
       let item = prepared.get(body.id);
       if (!item) {
-        if (usedPreprocessing.has(body.id) || prepared.size >= 4 || usedPreprocessing.size >= 100_000) throw new Error('Helper preprocessing unavailable');
+        if (usedPreprocessing.has(body.id) || prepared.size >= PREPROCESSING_CAPACITY + 1 || usedPreprocessing.size >= 100_000) throw new Error('Helper preprocessing unavailable');
         item = { shares: [] }; prepared.set(body.id, item); usedPreprocessing.add(body.id);
       }
       if (item.shares[party]) throw new Error('Duplicate helper key');
@@ -51,8 +51,9 @@ export function createHelperState(size) {
       return { registered: true };
     }
     if (path === '/internal/discard') {
-      usedPreprocessing.add(body.id);
-      prepared.delete(body.id);
+      const ids = body.preprocessingIds || [body.id];
+      if (!Array.isArray(ids) || ids.length > PREPROCESSING_CAPACITY || !ids.every(uuid)) throw new Error('Invalid preprocessing identifiers');
+      for (const id of ids) { usedPreprocessing.add(id); prepared.delete(id); }
       return { discarded: true };
     }
     if (path === '/internal/read') {

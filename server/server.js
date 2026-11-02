@@ -9,7 +9,7 @@ import { runSharedBlockOperation } from './crypto/operation.js';
 import { beginPreprocessing, generatePreprocessedDpf, consumePreprocessing } from './crypto/preprocessing.js';
 import { requestHelper } from './crypto/dealer-client.js';
 import { exchangeRead } from './crypto/read-round-store.js';
-import { BLOCK_BYTES, BLOCK_BITS, MAX_TEXT_BYTES, DEFAULT_DB_SIZE, ZERO_BLOCK_HEX, isBlockHex } from '../shared/block-format.js';
+import { BLOCK_BYTES, BLOCK_BITS, MAX_TEXT_BYTES, DEFAULT_DB_SIZE, ZERO_BLOCK_HEX, isBlockHex, PREPROCESSING_CAPACITY } from './crypto/block-config.js';
 
 const role = process.argv[2];
 if (!['a', 'b'].includes(role)) throw new Error('Start as: node server/server.js a|b');
@@ -26,7 +26,7 @@ const peerUrl = new URL(process.env.DUORAM_PEER_URL || `${defaultPeerScheme}://1
 const SIZE = Number(process.env.DB_SIZE || DEFAULT_DB_SIZE);
 if (!Number.isSafeInteger(SIZE) || SIZE < 2 || SIZE > 16384 || (SIZE & (SIZE - 1)) !== 0) throw new Error('DB_SIZE must be a power of two from 2 to 16384');
 const DOMAIN_BITS = Math.max(1, Math.ceil(Math.log2(SIZE)));
-const PROTOCOL_WIRE_VERSION = 'duoram-three-party-blinded-aes-block-v14';
+const PROTOCOL_WIRE_VERSION = 'duoram-three-party-blinded-aes-block-v15';
 let preprocessingMode = process.env.DUORAM_PREPROCESSING_MODE || 'dealer';
 if (!['dealer', 'ot'].includes(preprocessingMode)) throw new Error('DUORAM_PREPROCESSING_MODE must be dealer or ot');
 const INSTANCE_ID = randomUUID();
@@ -95,7 +95,8 @@ let queuedOperations = 0;
 let initiatorOtContexts = null;
 let initiatorOtSetupPromise = null;
 let responderOtContexts = null;
-let preparedItem = null;
+const preparedItems = [];
+let refillPromise = null, preprocessingPaused = false;
 let preparationPromise = null;
 let preprocessingError = null;
 const responderPreprocessing = new Map();
@@ -284,7 +285,7 @@ async function getInitiatorOtContexts() {
 async function runCoordinatorOperation(sessionId, operation, indexShareBits, valueShare) {
   // Check the paired database lifetime before starting or reusing OT state.
   const peer = await sendPeer('/internal/peer/check', {
-    protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, domainBits: DOMAIN_BITS,
+    protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS, domainBits: DOMAIN_BITS,
   });
   if (peer.role !== 'b') throw new Error('Coordinator must be paired with server B');
   const preprocessing = await takePreprocessing();
@@ -294,6 +295,7 @@ async function runCoordinatorOperation(sessionId, operation, indexShareBits, val
       operation,
       protocolVersion: PROTOCOL_WIRE_VERSION,
       databaseSize: SIZE,
+      blockBits: BLOCK_BITS,
       domainBits: DOMAIN_BITS,
       preprocessingId: preprocessing.id,
     });
@@ -338,17 +340,17 @@ async function runCoordinatorOperation(sessionId, operation, indexShareBits, val
     }
     commitLocalState(result);
   }
-  if (operationsEnabled()) void ensurePreprocessing().catch(() => {});
+  if (operationsEnabled()) refillPreprocessing();
   return result;
 }
 
-async function ensurePreprocessing() {
-  if (preparedItem) return preparedItem;
+async function prepareOneItem() {
+  if (preparedItems.length >= PREPROCESSING_CAPACITY) return preparedItems[0];
   if (!preparationPromise) {
     let startedId;
     preparationPromise = (async () => {
       const peer = await sendPeer('/internal/peer/check', {
-        protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, domainBits: DOMAIN_BITS,
+        protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS, domainBits: DOMAIN_BITS,
       });
       if (peer.role !== 'b') throw new Error('Preprocessing requires server B');
       const contexts = preprocessingMode === 'ot' ? await getInitiatorOtContexts() : null;
@@ -362,7 +364,7 @@ async function ensurePreprocessing() {
       if (completed.mode !== item.mode || completed.helperInstance !== item.helperInstance) {
         throw new Error('Preprocessing source changed during generation');
       }
-      preparedItem = item;
+      preparedItems.push(item);
       preprocessingError = null;
       return item;
     })().catch(async error => {
@@ -377,10 +379,34 @@ async function ensurePreprocessing() {
   return preparationPromise;
 }
 
+async function ensurePreprocessing() {
+  return preparedItems[0] || prepareOneItem();
+}
+
+// Only one generation task runs at a time. Accesses consume available items
+// immediately while this worker fills the remaining queue in the background.
+function refillPreprocessing() {
+  if (refillPromise || preprocessingPaused || !operationsEnabled()) return;
+  refillPromise = (async () => {
+    while (!preprocessingPaused && operationsEnabled() && preparedItems.length < PREPROCESSING_CAPACITY) {
+      await prepareOneItem();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  })().catch(() => {}).finally(() => { refillPromise = null; });
+}
+
 async function takePreprocessing() {
-  const item = await ensurePreprocessing();
-  preparedItem = null;
-  return consumePreprocessing(item);
+  await ensurePreprocessing();
+  return consumePreprocessing(preparedItems.shift());
+}
+
+async function discardPreparedItems() {
+  const items = preparedItems.splice(0);
+  for (const item of items) item.writePool?.discard();
+  if (!items.length) return;
+  const preprocessingIds = items.map(item => item.id);
+  await sendPeer('/internal/preprocess/abort', { preprocessingIds });
+  await sendHelper('/internal/discard', { id: randomUUID(), preprocessingIds });
 }
 
 async function enqueueClientOperation(res, operation) {
@@ -418,8 +444,9 @@ const requestHandler = async (req, res) => {
         blindVersion,
         preprocessing: {
           mode: preprocessingMode,
+          capacity: PREPROCESSING_CAPACITY,
           tripleProtocol: 'Du-Atallah',
-          ready: role === 'a' ? Number(Boolean(preparedItem)) : [...responderPreprocessing.values()].filter(entry => entry.complete).length,
+          ready: role === 'a' ? preparedItems.length : [...responderPreprocessing.values()].filter(entry => entry.complete).length,
           pending: role === 'a' ? Boolean(preparationPromise) : [...responderPreprocessing.values()].some(entry => !entry.complete),
           error: role === 'a' ? preprocessingError : null,
         },
@@ -434,20 +461,21 @@ const requestHandler = async (req, res) => {
       // outstanding preparation before discarding old-mode items on both peers.
       return enqueueClientOperation(res, async () => {
         if (!operationsEnabled()) return json(res, 503, { error: 'Restart the servers' });
-        if (preparationPromise) await preparationPromise.catch(() => {});
-        if (mode !== preprocessingMode) {
-          if (preparedItem) {
-            await sendPeer('/internal/preprocess/abort', { preprocessingId: preparedItem.id });
-            await sendHelper('/internal/discard', { id: preparedItem.id });
-            preparedItem.writePool?.discard();
-            preparedItem = null;
+        preprocessingPaused = true;
+        try {
+          if (refillPromise) await refillPromise;
+          if (preparationPromise) await preparationPromise.catch(() => {});
+          if (mode !== preprocessingMode) {
+            await discardPreparedItems();
+            await sendPeer('/internal/preprocess/mode', { mode });
+            preprocessingMode = mode;
           }
-          await sendPeer('/internal/preprocess/mode', { mode });
-          preprocessingMode = mode;
+          preprocessingError = null;
+          return json(res, 200, { mode: preprocessingMode });
+        } finally {
+          preprocessingPaused = false;
+          refillPreprocessing();
         }
-        preprocessingError = null;
-        void ensurePreprocessing().catch(() => {});
-        return json(res, 200, { mode: preprocessingMode });
       });
     }
 
@@ -534,7 +562,7 @@ const requestHandler = async (req, res) => {
       const body = await parseBody(req);
 
       if (role === 'b' && req.url === '/internal/peer/check') {
-        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.domainBits !== DOMAIN_BITS) {
+        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS || body.domainBits !== DOMAIN_BITS) {
           return json(res, 400, { error: 'Peer protocol configuration mismatch' });
         }
         return json(res, 200, { role, protocolVersion: PROTOCOL_WIRE_VERSION });
@@ -573,7 +601,7 @@ const requestHandler = async (req, res) => {
         const id = body.preprocessingId;
         const now = Date.now();
         for (const [key, expires] of seenPreprocessing) if (expires <= now) seenPreprocessing.delete(key);
-        if (!['dealer', 'ot'].includes(body.mode) || !validSessionId(id) || (body.mode === 'ot' && !responderOtContexts) || responderPreprocessing.size >= 2 ||
+        if (!['dealer', 'ot'].includes(body.mode) || !validSessionId(id) || (body.mode === 'ot' && !responderOtContexts) || responderPreprocessing.size >= PREPROCESSING_CAPACITY + 1 ||
             responderPreprocessing.has(id) || seenPreprocessing.has(id) || seenPreprocessing.size >= MAX_SEEN_SESSIONS) {
           return json(res, 409, { error: 'Preprocessing unavailable or identifier already used' });
         }
@@ -607,9 +635,13 @@ const requestHandler = async (req, res) => {
         return json(res, 200, { mode: preprocessingMode });
       }
       if (role === 'b' && req.url === '/internal/preprocess/abort') {
-        const entry = responderPreprocessing.get(body.preprocessingId);
-        if (entry) { clearTimeout(entry.timer); entry.item.writePool?.discard(); }
-        responderPreprocessing.delete(body.preprocessingId);
+        const ids = body.preprocessingIds || [body.preprocessingId];
+        if (!Array.isArray(ids) || ids.length > PREPROCESSING_CAPACITY || !ids.every(validSessionId)) return json(res, 400, { error: 'Invalid preprocessing identifiers' });
+        for (const id of ids) {
+          const entry = responderPreprocessing.get(id);
+          if (entry) { clearTimeout(entry.timer); entry.item.writePool?.discard(); }
+          responderPreprocessing.delete(id);
+        }
         return json(res, 200, { discarded: true });
       }
       if (role === 'b' && req.url === '/internal/read/exchange') {
@@ -617,7 +649,7 @@ const requestHandler = async (req, res) => {
       }
       if (role === 'b' && req.url === '/internal/op/run') {
         if (!ENABLED || !validSessionId(body.sessionId) || !['access', 'insert'].includes(body.operation)) return json(res, 400, { error: 'Invalid operation request' });
-        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.domainBits !== DOMAIN_BITS) {
+        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS || body.domainBits !== DOMAIN_BITS) {
           clientInputs.delete(body.sessionId);
           return json(res, 400, { error: 'Peer protocol configuration mismatch' });
         }
@@ -707,10 +739,10 @@ server.listen(ownPort, listenHost, () => {
   const scheme = tlsOptions ? 'https' : 'http';
   console.log(`Server ${role.toUpperCase()} listening on ${scheme}://${listenHost}:${ownPort}; secure operations ${ENABLED ? 'enabled by explicit gate' : 'disabled'}`);
   if (role === 'a' && operationsEnabled()) {
-    // Allow B to bind its listener, then prepare one query without client data.
+    // Allow B to bind, prepare the first item, then fill the ready queue.
     void (async () => {
       for (let attempt = 0; attempt < 20 && operationsEnabled(); attempt++) {
-        try { await ensurePreprocessing(); return; }
+        try { await ensurePreprocessing(); refillPreprocessing(); return; }
         catch (error) {
           if (!error.message.includes('ECONNREFUSED')) return;
           if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));

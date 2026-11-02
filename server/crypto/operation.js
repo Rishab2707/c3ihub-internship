@@ -1,6 +1,6 @@
 import { waitForReadExchange } from './read-round-store.js';
 import { createDuAtallahAndCallback } from './du-atallah.js';
-import { BLOCK_BYTES, BLOCK_BITS, isBlockHex } from '../../shared/block-format.js';
+import { BLOCK_BYTES, BLOCK_BITS, isBlockHex } from './block-config.js';
 
 export function shiftDpfEvaluation(evaluation, shift) {
   if (!Number.isInteger(shift) || shift < 0 || shift >= evaluation.flags.length) throw new TypeError('Invalid DPF shift');
