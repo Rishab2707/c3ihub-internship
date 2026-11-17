@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { StateStore } from './state-store.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import https from 'node:https';
 import { readFileSync } from 'node:fs';
@@ -26,7 +27,7 @@ const peerUrl = new URL(process.env.DUORAM_PEER_URL || `${defaultPeerScheme}://1
 const SIZE = Number(process.env.DB_SIZE || DEFAULT_DB_SIZE);
 if (!Number.isSafeInteger(SIZE) || SIZE < 2 || SIZE > 16384 || (SIZE & (SIZE - 1)) !== 0) throw new Error('DB_SIZE must be a power of two from 2 to 16384');
 const DOMAIN_BITS = Math.max(1, Math.ceil(Math.log2(SIZE)));
-const PROTOCOL_WIRE_VERSION = 'duoram-three-party-blinded-aes-block-v16';
+const PROTOCOL_WIRE_VERSION = 'duoram-three-party-blinded-aes-block-v17';
 let preprocessingMode = process.env.DUORAM_PREPROCESSING_MODE || 'dealer';
 if (!['dealer', 'ot'].includes(preprocessingMode)) throw new Error('DUORAM_PREPROCESSING_MODE must be dealer or ot');
 const INSTANCE_ID = randomUUID();
@@ -73,9 +74,10 @@ const ENABLED = (PROTOCOL_VALIDATED || testOnlyLocalOverride || researchMode) &&
   process.env.ENABLE_ONLINE_ORAM === '1' && PEER_TOKEN_VALID &&
   (securePeerTransport || testOnlyLocalOverride);
 let protocolFault = false;
+let recoveryReady = false, recoveryError = null;
 
 function operationsEnabled() {
-  return ENABLED && !protocolFault;
+  return ENABLED && !protocolFault && recoveryReady;
 }
 
 function closeRuntimeGate(error) {
@@ -83,7 +85,8 @@ function closeRuntimeGate(error) {
   console.error(`Server ${role.toUpperCase()} stopped secure operations; restart all three servers together: ${error.message}`);
 }
 
-// A hardcoded zero database. Each party initially owns a zero XOR share.
+const store = new StateStore({ role, size: SIZE, blockBits: BLOCK_BITS });
+// Arrays are restored before recovery enables any MPC access.
 const databaseShare = new Uint8Array(SIZE * BLOCK_BYTES);
 // Explicit publication is a separate plaintext snapshot. MPC reads/writes
 // continue to use databaseShare, blindShare and peerBlindedShare exclusively.
@@ -92,6 +95,7 @@ let publishedSnapshot = null;
 const blindShare = new Uint8Array(SIZE * BLOCK_BYTES);
 const peerBlindedShare = new Uint8Array(SIZE * BLOCK_BYTES);
 let blindVersion = 0, helperInstanceId = null;
+restoreLocalState();
 const clientInputs = new Map();
 const backgroundOperations = new Map();
 const operationResults = new Map();
@@ -272,12 +276,20 @@ async function sendHelper(path, payload) {
   return result;
 }
 
-function commitLocalState(result) {
-  databaseShare.set(result.updatedDatabaseShare);
-  blindShare.set(result.updatedBlindShare);
-  peerBlindedShare.set(result.updatedPeerBlindedShare);
-  blindVersion++;
+function restoreLocalState() {
+  if (store.live) {
+    databaseShare.set(store.live.arrays[0]); blindShare.set(store.live.arrays[1]); peerBlindedShare.set(store.live.arrays[2]);
+    blindVersion = store.live.metadata.version;
+  }
+  publishedSnapshot = store.publication();
+}
+function stageLocalState(id, result) {
+  store.prepare('live', id, [result.updatedDatabaseShare, result.updatedBlindShare, result.updatedPeerBlindedShare],
+    { receipt: { ok: true, validityShare: result.validityShare, acceptedShare: result.acceptedShare } });
   delete result.updatedDatabaseShare; delete result.updatedBlindShare; delete result.updatedPeerBlindedShare;
+}
+function commitLocalState(id) {
+  store.resolve('live', id, 'commit'); restoreLocalState();
 }
 
 function decodeDatabaseShare(encoded) {
@@ -302,16 +314,22 @@ function publicationResponse(snapshot) {
 async function publishDatabase() {
   const ownShare = Buffer.from(databaseShare);
   const metadata = { publicationId: randomUUID(), createdAt: new Date().toISOString(), version: blindVersion };
-  const peer = await sendPeer('/internal/publish/exchange', {
-    ...metadata, protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS,
-    databaseShare: ownShare.toString('hex'),
-  });
-  if (peer.publicationId !== metadata.publicationId || peer.version !== metadata.version ||
-      peer.databaseSize !== SIZE || peer.blockBits !== BLOCK_BITS) throw new Error('Publication response mismatch');
-  const snapshot = reconstructPublication(metadata, ownShare, decodeDatabaseShare(peer.databaseShare));
-  if (snapshot.digest !== peer.digest) throw new Error('Reconstructed publication digests disagree');
-  publishedSnapshot = snapshot;
-  return publicationResponse(snapshot);
+  try {
+    const peer = await sendPeer('/internal/publish/exchange', {
+      ...metadata, protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS,
+      databaseId: store.live.metadata.databaseId, databaseShare: ownShare.toString('hex'),
+    });
+    if (peer.publicationId !== metadata.publicationId || peer.version !== metadata.version ||
+        peer.databaseSize !== SIZE || peer.blockBits !== BLOCK_BITS) throw new Error('Publication response mismatch');
+    const snapshot = reconstructPublication(metadata, ownShare, decodeDatabaseShare(peer.databaseShare));
+    if (snapshot.digest !== peer.digest) throw new Error('Reconstructed publication digests disagree');
+    store.prepare('published', metadata.publicationId, [snapshot.data], { createdAt: metadata.createdAt });
+    store.decide('published', metadata.publicationId, 'commit');
+    await sendPeer('/internal/publish/commit', { publicationId: metadata.publicationId });
+    store.resolve('published', metadata.publicationId, 'commit');
+    publishedSnapshot = store.publication();
+    return publicationResponse(publishedSnapshot);
+  } catch (error) { closeRuntimeGate(error); throw error; }
 }
 
 async function getInitiatorOtContexts() {
@@ -334,7 +352,7 @@ async function getInitiatorOtContexts() {
 async function runCoordinatorOperation(sessionId, operation, indexShareBits, valueShare) {
   // Check the paired database lifetime before starting or reusing OT state.
   const peer = await sendPeer('/internal/peer/check', {
-    protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS, domainBits: DOMAIN_BITS,
+    protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS, domainBits: DOMAIN_BITS, databaseId: store.live?.metadata.databaseId,
   });
   if (peer.role !== 'b') throw new Error('Coordinator must be paired with server B');
   const preprocessing = await takePreprocessing();
@@ -344,6 +362,7 @@ async function runCoordinatorOperation(sessionId, operation, indexShareBits, val
       operation,
       protocolVersion: PROTOCOL_WIRE_VERSION,
       databaseSize: SIZE,
+      databaseId: store.live.metadata.databaseId,
       blockBits: BLOCK_BITS,
       domainBits: DOMAIN_BITS,
       preprocessingId: preprocessing.id,
@@ -366,28 +385,33 @@ async function runCoordinatorOperation(sessionId, operation, indexShareBits, val
     await sendPeer('/internal/op/wait', { sessionId });
   } catch (error) { closeRuntimeGate(error); throw error; }
   if (operation === 'insert') {
-    // The peer endpoint is idempotent, so retry an ambiguous transport failure
-    // before applying A's staged share.
-    let commitError;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        await sendHelper('/internal/commit', { id: sessionId });
-        await sendPeer('/internal/op/commit', { sessionId });
-        commitError = null;
-        break;
-      } catch (error) {
-        commitError = error;
-        if (error.status && error.status < 500) break;
-        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 200 * (2 ** attempt)));
+    try {
+      stageLocalState(sessionId, result);
+      if (testOnlyLocalOverride && process.env.DUORAM_TEST_CRASH_POINT === 'after-prepare') process.exit(91);
+      store.decide('live', sessionId, 'commit');
+      // The peer endpoint is idempotent, so retry an ambiguous transport failure
+      // before applying A's staged share.
+      let commitError;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await sendHelper('/internal/commit', { id: sessionId });
+          await sendPeer('/internal/op/commit', { sessionId });
+          commitError = null;
+          break;
+        } catch (error) {
+          commitError = error;
+          if (error.status && error.status < 500) break;
+          if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 200 * (2 ** attempt)));
+        }
       }
-    }
-    if (commitError) {
-      // B may already have committed despite a lost response. Continuing
-      // would evaluate subsequent accesses against inconsistent XOR shares.
-      closeRuntimeGate(commitError);
-      throw commitError;
-    }
-    commitLocalState(result);
+      if (commitError) {
+        // B may already have committed despite a lost response. Continuing
+        // would evaluate subsequent accesses against inconsistent XOR shares.
+        closeRuntimeGate(commitError);
+        throw commitError;
+      }
+      commitLocalState(sessionId);
+    } catch (error) { closeRuntimeGate(error); throw error; }
   }
   if (operationsEnabled()) refillPreprocessing();
   return result;
@@ -399,7 +423,7 @@ async function prepareOneItem() {
     let startedId;
     preparationPromise = (async () => {
       const peer = await sendPeer('/internal/peer/check', {
-        protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS, domainBits: DOMAIN_BITS,
+        protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS, domainBits: DOMAIN_BITS, databaseId: store.live?.metadata.databaseId,
       });
       if (peer.role !== 'b') throw new Error('Preprocessing requires server B');
       const contexts = preprocessingMode === 'ot' ? await getInitiatorOtContexts() : null;
@@ -489,6 +513,9 @@ const requestHandler = async (req, res) => {
         protocolValidated: PROTOCOL_VALIDATED,
         researchMode,
         operationsEnabled: operationsEnabled(),
+        recovering: ENABLED && !recoveryReady && !protocolFault,
+        recoveryError,
+        storage: store.status(),
         restartRequired: protocolFault,
         securePeerTransport,
         protocol: 'three-party DUORAM blinded read and blind refresh; research prototype',
@@ -561,6 +588,7 @@ const requestHandler = async (req, res) => {
       for (const [key, authorization] of resultAuthorizations) if (now >= authorization.expiresAt) resultAuthorizations.delete(key);
       for (const [key, expiresAt] of seenSessions) if (now >= expiresAt) seenSessions.delete(key);
       for (const [key, expiresAt] of committedDatabaseUpdates) if (now >= expiresAt) committedDatabaseUpdates.delete(key);
+      if (store.committed.has('live:' + sessionId)) return json(res, 409, { error: 'Persistent transaction already exists' });
       if (clientInputs.size >= 128 || clientInputs.has(sessionId) || backgroundOperations.has(sessionId) ||
           operationResults.has(sessionId) || seenSessions.has(sessionId)) {
         return json(res, 409, { error: 'Session already exists or capacity reached' });
@@ -624,26 +652,52 @@ const requestHandler = async (req, res) => {
 
     if (req.method === 'POST' && req.url.startsWith('/internal/')) {
       if (!isPeerRequest(req)) return json(res, 404, { error: 'Not found' });
-      if (!operationsEnabled()) return json(res, 501, { error: 'Secure operations are disabled', restartRequired: protocolFault });
+      const storageRoute = ['/internal/storage/status','/internal/storage/initialize','/internal/storage/resolve','/internal/storage/ready'].includes(req.url);
+      if (!ENABLED || protocolFault || (!recoveryReady && !storageRoute)) return json(res, 501, { error: 'Recovery or secure-operation gate is closed', restartRequired: protocolFault });
       requirePeerInstance(req.headers['x-duoram-peer-instance']);
       const body = await parseBody(req);
 
+      if (role === 'b' && storageRoute) {
+        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS) return json(res, 409, { error: 'Storage configuration mismatch' });
+        if (req.url === '/internal/storage/status') return json(res, 200, store.status());
+        if (recoveryReady) return json(res, 409, { error: 'Restart all parties before recovery' });
+        if (req.url === '/internal/storage/initialize') {
+          store.initialize(body.databaseId); restoreLocalState(); return json(res, 200, store.status());
+        }
+        if (body.databaseId !== store.live?.metadata.databaseId) return json(res, 409, { error: 'Storage database identity mismatch' });
+        if (req.url === '/internal/storage/resolve') {
+          store.resolve(body.kind, body.transactionId, body.outcome); restoreLocalState(); return json(res, 200, store.status());
+        }
+        if (store.pending.size || body.version !== blindVersion || body.transactionId !== store.live.metadata.transactionId) return json(res, 409, { error: 'Recovery is incomplete' });
+        const helper = await sendHelper('/internal/storage/ready', storageConfiguration({ ...body, id: randomUUID() }));
+        if (!helper.ready) throw new Error('Helper is not ready');
+        recoveryReady = true;
+        return json(res, 200, { ...store.status(), helperInstance: helper.dealerInstance });
+      }
+
+      if (role === 'b' && req.url === '/internal/publish/commit') {
+        try { store.resolve('published', body.publicationId, 'commit'); }
+        catch (error) { closeRuntimeGate(error); throw error; }
+        publishedSnapshot = store.publication();
+        return json(res, 200, { committed: true });
+      }
+
       if (role === 'b' && req.url === '/internal/publish/exchange') {
         if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS ||
-            body.version !== blindVersion || !validSessionId(body.publicationId) ||
+            body.version !== blindVersion || body.databaseId !== store.live.metadata.databaseId || !validSessionId(body.publicationId) ||
             typeof body.createdAt !== 'string' || !Number.isFinite(Date.parse(body.createdAt)) || stagedDatabaseShares.size !== 0) {
           return json(res, 409, { error: 'Publication state or configuration mismatch' });
         }
         const ownShare = Buffer.from(databaseShare);
         const snapshot = reconstructPublication({ publicationId: body.publicationId, createdAt: body.createdAt, version: body.version },
           ownShare, decodeDatabaseShare(body.databaseShare));
-        publishedSnapshot = snapshot;
+        store.prepare('published', body.publicationId, [snapshot.data], { createdAt: body.createdAt });
         return json(res, 200, { publicationId: snapshot.publicationId, version: snapshot.version,
           databaseSize: SIZE, blockBits: BLOCK_BITS, digest: snapshot.digest, databaseShare: ownShare.toString('hex') });
       }
 
       if (role === 'b' && req.url === '/internal/peer/check') {
-        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS || body.domainBits !== DOMAIN_BITS) {
+        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS || body.domainBits !== DOMAIN_BITS || body.databaseId !== store.live?.metadata.databaseId) {
           return json(res, 400, { error: 'Peer protocol configuration mismatch' });
         }
         return json(res, 200, { role, protocolVersion: PROTOCOL_WIRE_VERSION });
@@ -730,7 +784,7 @@ const requestHandler = async (req, res) => {
       }
       if (role === 'b' && req.url === '/internal/op/run') {
         if (!ENABLED || !validSessionId(body.sessionId) || !['access', 'insert'].includes(body.operation)) return json(res, 400, { error: 'Invalid operation request' });
-        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS || body.domainBits !== DOMAIN_BITS) {
+        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS || body.domainBits !== DOMAIN_BITS || body.databaseId !== store.live?.metadata.databaseId) {
           clientInputs.delete(body.sessionId);
           return json(res, 400, { error: 'Peer protocol configuration mismatch' });
         }
@@ -749,9 +803,9 @@ const requestHandler = async (req, res) => {
         const task = runPartyOperation(body.sessionId, body.operation, input.indexShareBits, input.valueShare, preprocessing)
           .then(result => {
             if (body.operation === 'insert') {
+              stageLocalState(body.sessionId, result);
               if (stagedDatabaseShares.size >= MAX_BACKGROUND_OPERATIONS) throw new Error('Too many staged database updates');
               const staged = {
-                state: result,
                 result: { ok: true, validityShare: result.validityShare, acceptedShare: result.acceptedShare },
                 cleanupTimer: null,
               };
@@ -794,10 +848,10 @@ const requestHandler = async (req, res) => {
         if (!validSessionId(body.sessionId)) return json(res, 400, { error: 'Invalid session id' });
         const now = Date.now();
         for (const [key, expiresAt] of committedDatabaseUpdates) if (now >= expiresAt) committedDatabaseUpdates.delete(key);
-        if (committedDatabaseUpdates.has(body.sessionId)) return json(res, 200, { committed: true });
+        if (store.committed.has('live:' + body.sessionId) || committedDatabaseUpdates.has(body.sessionId)) return json(res, 200, { committed: true });
         const staged = stagedDatabaseShares.get(body.sessionId);
         if (!staged) return json(res, 409, { error: 'No staged database update' });
-        commitLocalState(staged.state);
+        try { commitLocalState(body.sessionId); } catch (error) { closeRuntimeGate(error); throw error; }
         clearTimeout(staged.cleanupTimer);
         stagedDatabaseShares.delete(body.sessionId);
         committedDatabaseUpdates.set(body.sessionId, now + COMPLETED_OPERATION_TTL_MS);
@@ -814,21 +868,71 @@ const requestHandler = async (req, res) => {
   }
 };
 
+function storageConfiguration(extra = {}) {
+  return { protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS, ...extra };
+}
+
+async function recoverStorage() {
+  const peerStatus = () => sendPeer('/internal/storage/status', storageConfiguration());
+  const helperStatus = () => sendHelper('/internal/storage/status', storageConfiguration({ id: randomUUID() }));
+  let b = await peerStatus(), h = await helperStatus();
+  let a = store.status();
+  if (!a.initialized) {
+    if (b.initialized || h.initialized) throw new Error('A state is missing while another party has data; restore matching backups');
+    store.initialize(randomUUID()); restoreLocalState(); a = store.status();
+  }
+  const databaseId = a.databaseId;
+  for (const state of [b, h]) {
+    if (state.initialized && state.databaseId !== databaseId) throw new Error('Persistent database identities disagree');
+    if (!state.initialized && (a.version !== 0 || a.transactionId !== databaseId || a.pending.length)) throw new Error('A participant state is missing; restore matching backups');
+  }
+  if (!b.initialized) b = await sendPeer('/internal/storage/initialize', storageConfiguration({ databaseId }));
+  if (!h.initialized) h = await sendHelper('/internal/storage/initialize', storageConfiguration({ id: randomUUID(), databaseId }));
+  const pending = new Map();
+  for (const state of [store.status(), b, h]) for (const tx of state.pending) {
+    const key = tx.kind + ':' + tx.id;
+    if ([...pending.values()].some(other => other.kind === tx.kind && other.id !== tx.id)) throw new Error('Parties have different pending transactions');
+    pending.set(key, tx);
+  }
+  for (const tx of pending.values()) {
+    let outcome = store.decisions.get(tx.kind + ':' + tx.id);
+    if (!outcome) { store.decide(tx.kind, tx.id, 'abort'); outcome = 'abort'; }
+    const body = storageConfiguration({ databaseId, kind: tx.kind, transactionId: tx.id, outcome });
+    await sendPeer('/internal/storage/resolve', body);
+    if (tx.kind === 'live') await sendHelper('/internal/storage/resolve', { ...body, id: randomUUID() });
+    store.resolve(tx.kind, tx.id, outcome); restoreLocalState();
+  }
+  a = store.status(); b = await peerStatus(); h = await helperStatus();
+  for (const state of [b, h]) {
+    if (!state.initialized || state.databaseId !== a.databaseId || state.version !== a.version ||
+        state.transactionId !== a.transactionId || state.pending.length) throw new Error('Persistent participant versions disagree');
+  }
+  if (JSON.stringify(a.publication) !== JSON.stringify(b.publication)) throw new Error('Persisted publications disagree');
+  const ready = storageConfiguration({ databaseId, version: a.version, transactionId: a.transactionId });
+  const helper = await sendHelper('/internal/storage/ready', { ...ready, id: randomUUID() });
+  const peer = await sendPeer('/internal/storage/ready', ready);
+  const finalHelper = await helperStatus();
+  if (!finalHelper.ready || peer.helperInstance !== helper.dealerInstance) throw new Error('Helper recovery readiness mismatch');
+  recoveryReady = true; recoveryError = null;
+}
+
 const server = tlsOptions ? https.createServer(tlsOptions, requestHandler) : http.createServer(requestHandler);
 
 server.listen(ownPort, listenHost, () => {
   const scheme = tlsOptions ? 'https' : 'http';
   console.log(`Server ${role.toUpperCase()} listening on ${scheme}://${listenHost}:${ownPort}; secure operations ${ENABLED ? 'enabled by explicit gate' : 'disabled'}`);
-  if (role === 'a' && operationsEnabled()) {
+  if (role === 'a' && ENABLED) {
     // Allow B to bind, prepare the first item, then fill the ready queue.
     void (async () => {
-      for (let attempt = 0; attempt < 20 && operationsEnabled(); attempt++) {
-        try { await ensurePreprocessing(); refillPreprocessing(); return; }
+      for (let attempt = 0; attempt < 40 && !protocolFault; attempt++) {
+        try { await recoverStorage(); await ensurePreprocessing(); refillPreprocessing(); return; }
         catch (error) {
-          if (!error.message.includes('ECONNREFUSED')) return;
-          if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 250));
+          recoveryError = error.message;
+          if (!error.message.includes('ECONNREFUSED')) { closeRuntimeGate(error); return; }
+          if (attempt < 39) await new Promise(resolve => setTimeout(resolve, 250));
         }
       }
+      if (!recoveryReady && !protocolFault) closeRuntimeGate(new Error(recoveryError || 'Recovery startup timed out'));
     })();
   }
 });

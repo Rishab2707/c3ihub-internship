@@ -3,6 +3,8 @@ import https from 'node:https';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createHelperState } from './crypto/helper-state.js';
+import { StateStore } from './state-store.js';
+import { BLOCK_BITS } from './crypto/block-config.js';
 import { DEFAULT_DB_SIZE } from '../shared/block-format.js';
 
 const tokens = [process.env.DUORAM_DEALER_TOKEN_A, process.env.DUORAM_DEALER_TOKEN_B];
@@ -20,7 +22,8 @@ const dealerInstance = randomUUID();
 const clients = [null, null];
 const size = Number(process.env.DB_SIZE || DEFAULT_DB_SIZE);
 if (!Number.isSafeInteger(size) || size < 2 || size > 16384 || (size & (size - 1)) !== 0) throw new Error('DB_SIZE must be a power of two from 2 to 16384');
-const handleHelper = createHelperState(size);
+const store = new StateStore({ role: 'helper', size, blockBits: BLOCK_BITS });
+const handleHelper = createHelperState(size, store);
 const batches = new Map();
 const seen = new Set();
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -32,7 +35,7 @@ function remove(id) {
   clearTimeout(batch.timer); batch.shares.forEach(erase); batches.delete(id);
 }
 const server = (tls ? https : http).createServer(tls || {}, async (req, res) => {
-  if (req.method !== 'POST' || !['/internal/triples', '/internal/preprocess', '/internal/discard', '/internal/read', '/internal/stage-update', '/internal/commit'].includes(req.url)) {
+  if (req.method !== 'POST' || !['/internal/triples', '/internal/preprocess', '/internal/discard', '/internal/read', '/internal/stage-update', '/internal/commit', '/internal/storage/status', '/internal/storage/initialize', '/internal/storage/resolve', '/internal/storage/ready'].includes(req.url)) {
     return reply(res, 404, { error: 'Not found' });
   }
   const supplied = Buffer.from(req.headers['x-duoram-dealer-token'] || '');
@@ -53,6 +56,7 @@ const server = (tls ? https : http).createServer(tls || {}, async (req, res) => 
       const result = await handleHelper(req.url, body, party);
       return reply(res, 200, { ...result, id, party, dealerInstance });
     }
+    if (!handleHelper.isReady()) return reply(res, 409, { error: 'Helper persistence recovery is pending' });
     let batch = batches.get(id);
     if (!batch) {
       if (seen.has(id)) return reply(res, 409, { error: 'Triple identifier already consumed or expired' });

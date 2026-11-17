@@ -2,10 +2,15 @@ import { randomBytes } from 'node:crypto';
 import { evaluateDuoramDpfValues } from './duoram-dpf.js';
 import { BLOCK_BYTES, BLOCK_BITS, PREPROCESSING_CAPACITY, isBlockHex } from './block-config.js';
 
-export function createHelperState(size) {
+export function createHelperState(size, store) {
   const domainBits = Math.max(1, Math.ceil(Math.log2(size)));
   const blinds = [new Uint8Array(size * BLOCK_BYTES), new Uint8Array(size * BLOCK_BYTES)];
-  let version = 0, activeUpdate = null;
+  let version = 0, activeUpdate = null, recoveryReady = false;
+  const readyParties = new Set();
+  function restore() {
+    if (store.live) { blinds[0].set(store.live.arrays[0]); blinds[1].set(store.live.arrays[1]); version = store.live.metadata.version; }
+  }
+  restore();
   const prepared = new Map(), usedPreprocessing = new Set(), sessions = new Map(), seenSessions = new Set();
   const uuid = value => typeof value === 'string' && /^[0-9a-f-]{36}$/i.test(value);
   function paired(entry, phase, party, contribution, finish) {
@@ -35,7 +40,28 @@ export function createHelperState(size) {
   function projected(evaluation) {
     return { flags: evaluation.flags, values: evaluation.values };
   }
-  return async function handle(path, body, party) {
+  const handle = async function(path, body, party) {
+    if (path.startsWith('/internal/storage/')) {
+      if (body.databaseSize !== size || body.blockBits !== BLOCK_BITS) throw new Error('Helper storage dimensions mismatch');
+      if (path === '/internal/storage/status') return { ...store.status(), ready: recoveryReady };
+      if (!uuid(body.databaseId)) throw new Error('Missing database identity');
+      if (path === '/internal/storage/initialize') {
+        if (party !== 0 || recoveryReady) throw new Error('Helper initialization unavailable');
+        store.initialize(body.databaseId); restore(); return store.status();
+      }
+      if (body.databaseId !== store.live?.metadata.databaseId) throw new Error('Helper database identity mismatch');
+      if (path === '/internal/storage/resolve') {
+        if (party !== 0 || recoveryReady || body.kind !== 'live') throw new Error('Helper recovery unavailable');
+        store.resolve('live', body.transactionId, body.outcome); restore(); return store.status();
+      }
+      if (path === '/internal/storage/ready') {
+        if (store.pending.size || body.version !== version || body.transactionId !== store.live.metadata.transactionId) throw new Error('Helper recovery is incomplete');
+        readyParties.add(party); recoveryReady = readyParties.size === 2;
+        return { ...store.status(), ready: recoveryReady };
+      }
+      throw new Error('Unknown helper storage route');
+    }
+    if (!recoveryReady) throw new Error('Persistent recovery must finish before helper operations');
     if (path === '/internal/preprocess') {
       if (body.databaseSize !== size || body.blockBits !== BLOCK_BITS || body.domainBits !== domainBits || body.key?.party !== party || body.key?.domainBits !== domainBits) {
         throw new Error('Helper preprocessing configuration mismatch');
@@ -106,20 +132,24 @@ export function createHelperState(size) {
             return byte ^ dpf.values[i ^ entry.shift][b] ^ (-dpf.flags[i ^ entry.shift] & correction[b]);
           });
         });
+        store.prepare('live', body.id, entry.staged);
         return [{ staged: true }, { staged: true }];
       });
     }
     if (path === '/internal/commit') {
+      if (party === 0 && store.committed.has('live:' + body.id)) return { committed: true, version };
       const entry = sessions.get(body.id);
       if (party !== 0 || !entry) throw new Error('Helper commit unavailable');
       if (entry.committed) return { committed: true, version: entry.version + 1 };
       if (!entry.staged || entry.version !== version || activeUpdate !== body.id) throw new Error('Helper commit state mismatch');
-      blinds[0].set(entry.staged[0]); blinds[1].set(entry.staged[1]);
-      version++; activeUpdate = null; entry.committed = true;
+      store.resolve('live', body.id, 'commit');
+      restore(); activeUpdate = null; entry.committed = true;
       delete entry.staged; delete entry.material;
       const timer = setTimeout(() => sessions.delete(body.id), 5 * 60_000); timer.unref();
       return { committed: true, version };
     }
     throw new Error('Unknown helper route');
   };
+  handle.isReady = () => recoveryReady;
+  return handle;
 }

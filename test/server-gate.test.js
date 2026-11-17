@@ -26,7 +26,7 @@ async function waitForStatus(baseUrl, child, fetchRequest = fetch) {
     if (child.exitCode !== null) throw new Error(`Server exited before becoming ready (code ${child.exitCode})`);
     try {
       const response = await fetchRequest(`${baseUrl}/api/status`);
-      if (response.ok) return response.json();
+      if (response.ok) { const state = await response.json(); if (!state.recovering) return state; }
     } catch (error) { lastError = error; }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
@@ -37,10 +37,16 @@ test('both server processes keep public ORAM routes fail-closed', async t => {
   const [portA, portB] = await Promise.all([reservePort(), reservePort()]);
   assert.notEqual(portA, portB);
   const token = randomBytes(32).toString('hex');
+  const stateDirectory = mkdtempSync(join(resolve(process.cwd()), '.test-state-'));
+  t.after(() => {
+    if (dirname(resolve(stateDirectory)) !== resolve(process.cwd()) || !basename(stateDirectory).startsWith('.test-state-')) throw new Error('Unsafe fixture path');
+    rmSync(stateDirectory, { recursive: true, force: true });
+  });
   const children = ['a', 'b'].map(role => spawn(process.execPath, ['server/server.js', role], {
     cwd: process.cwd(),
     env: {
       ...process.env,
+      DUORAM_DATA_DIR: join(stateDirectory, role),
       NODE_ENV: 'production',
       DUORAM_TEST_ENABLE_ORAM: '0',
       ENABLE_ONLINE_ORAM: '0',
@@ -256,14 +262,15 @@ test('blinded three-party reads/writes preserve state across DPF triple modes wi
   helperProxy.listen(0, '127.0.0.1'); await once(helperProxy, 'listening');
   const helperProxyPort = helperProxy.address().port;
   t.after(() => new Promise(resolve => { helperProxy.close(resolve); helperProxy.closeAllConnections(); }));
-  const launchServer = role => spawn(process.execPath, ['server/server.js', role], {
+  const launchServer = (role, extra = {}) => spawn(process.execPath, ['server/server.js', role], {
     cwd: process.cwd(),
     env: {
       ...process.env,
+      DUORAM_DATA_DIR: join(tlsDirectory, role),
       NODE_ENV: 'test',
       DUORAM_TEST_ENABLE_ORAM: '1',
       ENABLE_ONLINE_ORAM: '1',
-      DB_SIZE: '1024',
+      DB_SIZE: '1024', SLOT_BITS: '1024',
       DUORAM_PEER_TOKEN: token,
       DUORAM_PORT_A: String(portA),
       DUORAM_PORT_B: String(portB),
@@ -277,12 +284,14 @@ test('blinded three-party reads/writes preserve state across DPF triple modes wi
       DUORAM_TLS_CA_PATH: certPath,
       DUORAM_HOST: '127.0.0.1',
       DUORAM_ALLOWED_ORIGINS: clientBase,
+      ...extra,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   const children = ['a', 'b'].map(launchServer);
-  const dealer = spawn(process.execPath, ['server/dealer.js'], {
+  const launchHelper = () => spawn(process.execPath, ['server/dealer.js'], {
     cwd: process.cwd(), env: { ...process.env,
+      DUORAM_DATA_DIR: join(tlsDirectory, 'helper'), DB_SIZE: '1024', SLOT_BITS: '1024',
       DUORAM_HOST: '127.0.0.1', DUORAM_PORT_DEALER: String(dealerPort),
       DUORAM_DEALER_TOKEN_A: dealerTokens[0], DUORAM_DEALER_TOKEN_B: dealerTokens[1],
       DUORAM_TLS_KEY_PATH: keyPath, DUORAM_TLS_CERT_PATH: certPath, DUORAM_TLS_CA_PATH: certPath,
@@ -290,6 +299,9 @@ test('blinded three-party reads/writes preserve state across DPF triple modes wi
   });
   const errors = children.map(() => '');
   children.forEach((child, index) => child.stderr.setEncoding('utf8').on('data', chunk => { errors[index] += chunk; }));
+  let dealer = launchHelper();
+  let helperErrors = '';
+  dealer.stderr.setEncoding('utf8').on('data', chunk => { helperErrors += chunk; });
   t.after(async () => {
     if (dealer.exitCode === null) { dealer.kill(); await once(dealer, 'close'); }
     for (const child of children) if (child.exitCode === null) child.kill();
@@ -482,11 +494,14 @@ test('blinded three-party reads/writes preserve state across DPF triple modes wi
 
   hideCommitAcknowledgement = true;
   const sessionId = randomUUID();
-  const { shareA, shareB } = makeIndexShares(5);
-  await post(baseB, '/api/share', { sessionId, indexShareBits: shareB, valueShare: ZERO_BLOCK_HEX });
+  const { shareA, shareB } = makeIndexShares(8);
+  const interruptedBlock = encodeTextBlock('Recovered commit');
+  const interruptedMask = randomBytes(BLOCK_BYTES);
+  const interruptedValueB = Buffer.from(interruptedBlock.map((byte, i) => byte ^ interruptedMask[i])).toString('hex');
+  await post(baseB, '/api/share', { sessionId, indexShareBits: shareB, valueShare: interruptedValueB });
   const failedWrite = await fetch(`${baseA}/api/insert`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId, indexShareBits: shareA, valueShare: ZERO_BLOCK_HEX }),
+    body: JSON.stringify({ sessionId, indexShareBits: shareA, valueShare: interruptedMask.toString('hex') }),
   });
   assert.equal(failedWrite.status, 503);
   const haltedStatus = await (await fetch(`${baseA}/api/status`)).json();
@@ -498,7 +513,7 @@ test('blinded three-party reads/writes preserve state across DPF triple modes wi
   });
   assert.equal(haltedRead.status, 501);
 
-  // Restarting only A must not pair its zero database with B's existing share.
+  // Restarting only A must still reject the old peers' process lifetime.
   const oldA = children[0];
   oldA.kill();
   await once(oldA, 'close');
@@ -517,5 +532,52 @@ test('blinded three-party reads/writes preserve state across DPF triple modes wi
     assert.equal(state.operationsEnabled, false);
     assert.equal(state.restartRequired, true);
   }
+
+  async function stopGroup() {
+    await Promise.all([...children, dealer].map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const closed = once(child, 'close'); child.kill(); await closed;
+    }));
+  }
+  async function restartGroup(extraA = {}) {
+    await stopGroup();
+    hideCommitAcknowledgement = false;
+    dealer = launchHelper();
+    dealer.stderr.setEncoding('utf8').on('data', chunk => { helperErrors += chunk; });
+    for (let i = 0; i < 2; i++) {
+      children[i] = launchServer(i === 0 ? 'a' : 'b', i === 0 ? extraA : {});
+      children[i].stderr.setEncoding('utf8').on('data', chunk => { errors[i] += chunk; });
+    }
+    const states = await Promise.all([waitForStatus(baseA, children[0], fetch), waitForStatus(baseB, children[1], fetch)]);
+    for (const state of states) assert.equal(state.operationsEnabled, true, errors.join('\n') + helperErrors);
+    assert.equal(states[0].storage.databaseId, statusA.storage.databaseId);
+  }
+
+  // B/helper committed, but A died before applying its recorded commit.
+  // A must replay that decision, restore all blinds and keep publication separate.
+  await restartGroup();
+  await readClient(8, 'Recovered commit');
+  await readClient(5, 'First post');
+  for (const base of [baseA, baseB]) assert.deepEqual(await publishedFrom(base), nextPublication);
+  await writeClient(9, 'After recovery');
+  await readClient(9, 'After recovery');
+  const recoveredPublication = await post(baseA, '/api/publish', {});
+  assert.deepEqual(publishedSlot(recoveredPublication, 8), { occupied: true, text: 'Recovered commit' });
+  assert.deepEqual(publishedSlot(recoveredPublication, 9), { occupied: true, text: 'After recovery' });
+
+  // Crash after all durable prepares, before A records a commit decision.
+  // Recovery aborts this write, preserving all earlier committed posts.
+  await restartGroup({ DUORAM_TEST_CRASH_POINT: 'after-prepare' });
+  for (const base of [baseA, baseB]) assert.deepEqual(await publishedFrom(base), recoveredPublication);
+  await assert.rejects(writeClient(10, 'Must abort'));
+  if (children[0].exitCode === null) await once(children[0], 'close');
+  assert.equal(children[0].exitCode, 91);
+  await restartGroup();
+  await readClient(10, null);
+  await readClient(8, 'Recovered commit');
+  await writeClient(10, 'After abort');
+  await readClient(10, 'After abort');
+  for (const base of [baseA, baseB]) assert.deepEqual(await publishedFrom(base), recoveredPublication);
+  console.log('Persistent shares, blind recovery, publication restore, commit replay and prepare abort verified.');
 
 });

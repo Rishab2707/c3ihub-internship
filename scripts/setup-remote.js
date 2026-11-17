@@ -55,6 +55,7 @@ try {
   const common = role => ({
     NODE_ENV:'production', ENABLE_ONLINE_ORAM:'1', DUORAM_RESEARCH_MODE:'1',
     DUORAM_HOST:isIP(ips[role])===6?'::':'0.0.0.0',
+    DUORAM_DATA_DIR:'./data/'+role,
     DB_SIZE:'1024', SLOT_BITS:'1024', DUORAM_PREPROCESSING_MODE:'dealer',
     DUORAM_PORT_A:'4101', DUORAM_PORT_B:'4102', DUORAM_PORT_DEALER:'4103',
     DUORAM_ALLOWED_ORIGINS:urls.client,

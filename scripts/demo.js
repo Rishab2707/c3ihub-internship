@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { mkdirSync, existsSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_DB_SIZE, BLOCK_BITS, PREPROCESSING_CAPACITY, SLOT_BIT_OPTIONS, DATABASE_BIT_EXPONENTS, createBlockFormat } from '../shared/block-format.js';
@@ -32,6 +34,32 @@ function validateConfiguration(input) {
   return { databaseBits: input.databaseBits, slotBits: input.slotBits, preprocessingMode: input.preprocessingMode };
 }
 configuration = validateConfiguration(configuration);
+const dataRoot = resolve(process.env.DUORAM_DEMO_DATA_DIR || join(root, 'data', 'demo'));
+mkdirSync(dataRoot, { recursive: true, mode: 0o700 });
+const manifestPath = join(dataRoot, 'active.json');
+let generation = randomUUID();
+if (existsSync(manifestPath)) {
+  const saved = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  if (saved.format !== 1 || !/^[0-9a-f-]{36}$/i.test(saved.generation)) throw new Error('Invalid demo dataset manifest');
+  const restored = validateConfiguration(saved.configuration);
+  if ((process.env.DB_SIZE && Number(process.env.DB_SIZE) !== restored.databaseBits / restored.slotBits) ||
+      (process.env.SLOT_BITS && Number(process.env.SLOT_BITS) !== restored.slotBits)) {
+    throw new Error('Saved dimensions differ from the environment. Restart without dimension overrides and use Apply sizes and restart to create an empty dataset.');
+  }
+  configuration = restored; generation = saved.generation;
+} else saveManifest(configuration, generation);
+
+function saveManifest(config, id) {
+  const temporary = join(dataRoot, 'active-' + randomUUID() + '.tmp');
+  const fd = openSync(temporary, 'wx', 0o600);
+  try { writeFileSync(fd, JSON.stringify({ format: 1, generation: id, configuration: config }) + '\n'); fsyncSync(fd); }
+  finally { closeSync(fd); }
+  renameSync(temporary, manifestPath);
+  if (process.platform !== 'win32') {
+    const directoryFd = openSync(dataRoot, 'r');
+    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+  }
+}
 
 function launch(args, env) {
   const child = spawn(process.execPath, args, { cwd: root, env, stdio: 'inherit', windowsHide: true });
@@ -72,7 +100,7 @@ async function waitForListener(url, child) {
   throw new Error('Backend startup timed out');
 }
 
-async function startBackends(config) {
+async function startBackends(config, dataset) {
   const dealerTokens = [randomBytes(32).toString('hex'), randomBytes(32).toString('hex')];
   const common = {
     ...process.env,
@@ -88,18 +116,25 @@ async function startBackends(config) {
     // The per-browser reset capability belongs only to this supervisor/Vite.
     DUORAM_CONTROL_TOKEN: '',
   };
-  const helper = launch(['server/dealer.js'], { ...common, DUORAM_DEALER_TOKEN_A: dealerTokens[0], DUORAM_DEALER_TOKEN_B: dealerTokens[1] });
+  const helper = launch(['server/dealer.js'], { ...common, DUORAM_DATA_DIR: join(dataRoot, dataset, 'helper'), DUORAM_DEALER_TOKEN_A: dealerTokens[0], DUORAM_DEALER_TOKEN_B: dealerTokens[1] });
   backendChildren.push(helper);
   await waitForListener(`http://127.0.0.1:${dealerPort}/`, helper);
   for (const role of ['b', 'a']) {
     const child = launch(['server/server.js', role], {
-      ...common, DUORAM_PEER_URL: `http://127.0.0.1:${role === 'a' ? portB : portA}`,
+      ...common, DUORAM_DATA_DIR: join(dataRoot, dataset, role), DUORAM_PEER_URL: `http://127.0.0.1:${role === 'a' ? portB : portA}`,
       [role === 'a' ? 'DUORAM_DEALER_TOKEN_A' : 'DUORAM_DEALER_TOKEN_B']: dealerTokens[role === 'a' ? 0 : 1],
     });
     backendChildren.push(child);
     await waitForListener(`http://127.0.0.1:${role === 'a' ? portA : portB}/api/status`, child);
   }
-  ready = true;
+  const deadline = Date.now() + 480_000;
+  while (Date.now() < deadline) {
+    const state = await (await fetch('http://127.0.0.1:' + portA + '/api/status')).json();
+    if (state.restartRequired) throw new Error(state.recoveryError || 'Backend recovery failed');
+    if (state.operationsEnabled) { ready = true; return; }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error('Backend recovery timed out');
 }
 
 function json(res, status, value) {
@@ -133,8 +168,10 @@ const control = createServer(async (req, res) => {
     restarting = true; ready = false;
     try {
       await stopBackends();
-      await startBackends(next);
-      configuration = next;
+      const nextGeneration = randomUUID();
+      await startBackends(next, nextGeneration);
+      saveManifest(next, nextGeneration);
+      configuration = next; generation = nextGeneration;
       return json(res, 200, { ...configuration, slots: next.databaseBits / next.slotBits, queueCapacity: PREPROCESSING_CAPACITY, ready: true });
     } catch (error) {
       ready = false;
@@ -158,14 +195,14 @@ function stop(code) {
 control.on('error', error => { console.error(error.message); stop(1); });
 control.listen(controlPort, '127.0.0.1', async () => {
   try {
-    await startBackends(configuration);
+    await startBackends(configuration, generation);
     launch(['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', String(clientPort), '--strictPort'], {
       ...process.env, NODE_ENV: 'development',
       VITE_DUORAM_SERVER_A: `http://127.0.0.1:${portA}`, VITE_DUORAM_SERVER_B: `http://127.0.0.1:${portB}`,
       VITE_DUORAM_CONTROL_URL: `http://127.0.0.1:${controlPort}`,
       VITE_DUORAM_CONTROL_TOKEN: controlToken,
     });
-    console.log(`Open http://127.0.0.1:${clientPort}. Size changes in the browser restart all three parties and erase all posts.`);
+    console.log(`Open http://127.0.0.1:${clientPort}. Normal restarts restore data. Applying sizes starts a new empty dataset.`);
   } catch (error) { console.error(error.message); stop(1); }
 });
 process.on('SIGINT', () => stop(0));

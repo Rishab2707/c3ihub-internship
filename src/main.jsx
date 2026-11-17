@@ -82,6 +82,7 @@ function App() {
   const [resetting, setResetting] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [publication, setPublication] = useState(null);
+  const [publicationSource, setPublicationSource] = useState(null);
   const [publishError, setPublishError] = useState(null);
   const resettingRef = useRef(false), statusGeneration = useRef(0);
   const { blockBytes, maxTextBytes, encodeTextBlock, decodeTextBlock, blockFromHex } = createBlockFormat(slotBits);
@@ -122,6 +123,7 @@ function App() {
         setDatabaseSize(a.size);
         setDomainBits(a.domainBits);
         if (paired) setSlotBits(a.blockBits);
+        if (ready) setPublicationSource(a.storage?.databaseId || null);
         setDatabaseOverview(paired ? { slots: a.size, slotBits: a.blockBits, totalBits: a.size * a.blockBits } : null);
         setPreprocessingQueue(paired ? {
           ready: Math.min(a.preprocessing?.ready || 0, b.preprocessing?.ready || 0),
@@ -133,7 +135,8 @@ function App() {
         setEnabled(ready && a.preprocessing?.ready > 0);
         setStatus(!paired ? 'Configure one server A endpoint and one server B endpoint with matching database sizes' :
           ready ? (a.preprocessing?.error || `Both servers ready · ${a.size.toLocaleString()} blocks of ${a.blockBits} bits · ${a.preprocessing?.ready ? 'Next access prepared' : 'Preparing next access'}`) :
-            a.restartRequired || b.restartRequired ? 'Restart both database servers and the helper together' : 'Protocol validation gate is closed');
+            a.restartRequired || b.restartRequired ? (a.recoveryError || 'Restart both database servers and the helper together') :
+            a.recovering || b.recovering ? 'Recovering persistent database state...' : 'Protocol validation gate is closed');
       })
       .catch(() => { if (active && generation === statusGeneration.current) { setEnabled(false); setCanSwitch(false); setDatabaseOverview(null); setPreprocessingQueue(null); setStatus('Start both backend servers to connect'); } })
       .finally(() => { if (active) timer = setTimeout(refresh, 2000); });
@@ -161,27 +164,45 @@ function App() {
     }
   }
 
+  function decodePublication(snapshot) {
+    const format = createBlockFormat(snapshot.blockBits);
+    if (!Number.isInteger(snapshot.size) || snapshot.size < 2 || snapshot.size > 16384 ||
+        snapshot.encoding !== 'hex' || typeof snapshot.database !== 'string' ||
+        snapshot.database.length !== snapshot.size * format.blockBytes * 2 || !/^[0-9a-f]+$/.test(snapshot.database)) {
+      throw new Error('Invalid published database response');
+    }
+    const posts = Array.from({ length: snapshot.size }, (_, index) => {
+      const start = index * format.blockBytes * 2;
+      try {
+        const block = format.blockFromHex(snapshot.database.slice(start, start + format.blockBytes * 2));
+        return { index, ...format.decodeTextBlock(block) };
+      } catch {
+        return { index, error: 'Cannot decode this slot' };
+      }
+    });
+    return { publicationId: snapshot.publicationId, size: snapshot.size, version: snapshot.version,
+      posts, postCount: posts.filter(post => post.occupied).length };
+  }
+
+  useEffect(() => {
+    if (!publicationSource) return;
+    let active = true;
+    setPublication(null); setPublishError(null);
+    fetch(A + '/api/published').then(async response => {
+      if (response.status === 404) return null;
+      const snapshot = await response.json();
+      if (!response.ok) throw new Error(snapshot.error || 'Cannot load saved publication');
+      return decodePublication(snapshot);
+    }).then(saved => { if (active && saved) setPublication(current => current || saved); })
+      .catch(error => { if (active) setPublishError(error.message); });
+    return () => { active = false; };
+  }, [publicationSource]);
+
   async function publish() {
     setPublishing(true); setPublishError(null);
     try {
       const snapshot = await request(`${A}/api/publish`, 'POST', {});
-      const format = createBlockFormat(snapshot.blockBits);
-      if (!Number.isInteger(snapshot.size) || snapshot.size < 2 || snapshot.size > 16384 ||
-          snapshot.encoding !== 'hex' || typeof snapshot.database !== 'string' ||
-          snapshot.database.length !== snapshot.size * format.blockBytes * 2 || !/^[0-9a-f]+$/.test(snapshot.database)) {
-        throw new Error('Invalid published database response');
-      }
-      const posts = Array.from({ length: snapshot.size }, (_, index) => {
-        const start = index * format.blockBytes * 2;
-        try {
-          const block = format.blockFromHex(snapshot.database.slice(start, start + format.blockBytes * 2));
-          return { index, ...format.decodeTextBlock(block) };
-        } catch {
-          return { index, error: 'Cannot decode this slot' };
-        }
-      });
-      setPublication({ publicationId: snapshot.publicationId, size: snapshot.size, version: snapshot.version,
-        posts, postCount: posts.filter(post => post.occupied).length });
+      setPublication(decodePublication(snapshot));
     } catch (error) {
       setPublishError(error.message);
     } finally { setPublishing(false); }
@@ -309,7 +330,7 @@ function App() {
         </div>
         <p className="configuration-preview">Selected sizes: {((2 ** draftDatabaseExponent) / draftSlotBits).toLocaleString()} slots, up to {draftSlotBits / 8 - 2} ASCII characters per post.</p>
         <button className="secondary" disabled={!controlAvailable || busy || switching || resetting || publishing} onClick={applyConfiguration}>{resetting ? 'Restarting all parties...' : 'Apply sizes and restart'}</button>
-        <p className="note">Applying sizes erases all posts and queued DPFs for every client, then restarts A, B and the helper. Slots = database bits / slot bits.</p>
+        <p className="note">Applying sizes starts a new empty dataset for every client and restarts A, B and the helper. Normal restarts preserve saved posts. Slots = database bits / slot bits.</p>
         {!CONTROL && <p className="note">Start with npm run demo to enable size controls.</p>}
         {configurationError && <p className="configuration-error" role="alert">{configurationError}</p>}
       </div>
@@ -329,7 +350,7 @@ function App() {
         <h2 id="publication-title">Published posts</h2>
         <button disabled={!canSwitch || busy || switching || resetting || publishing} onClick={publish}>{publishing ? 'Publishing...' : 'Publish'}</button>
       </div>
-      <p className="note">Publish shares all current posts with both servers and displays a snapshot here. Reads and writes continue on the XOR-shared database. Publish again to include later posts.</p>
+      <p className="note">Publish shares all current posts with both servers and displays a snapshot here. Reads and writes continue on the XOR-shared database. Publish again to include later posts. The last published snapshot is saved and restored after restart.</p>
       {publishError && <p className="configuration-error" role="alert">{publishError}</p>}
       {publication ? <>
         <p className="publication-summary" aria-live="polite">{publication.postCount.toLocaleString()} posts across {publication.size.toLocaleString()} indices. Snapshot version {publication.version}.</p>

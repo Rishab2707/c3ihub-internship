@@ -30,11 +30,11 @@ Use **Database configuration** to select:
 
 The page calculates **slots = database bits / slot bits** before applying the change. Available combinations produce 8-4,096 slots. The two metadata bytes stay fixed, so the text limits are 30, 62, 126 and 254 ASCII characters respectively.
 
-Click **Apply sizes and restart** to erase all posts and preprocessing for every client. The demo supervisor stops and restarts A, B and the helper with matching sizes, fresh credentials, empty arrays and new preprocessing. OT contexts are also recreated if OT mode is selected. The React page stays open and reconnects. This reset also occurs when applying the same sizes again.
+Click **Apply sizes and restart** to start a new empty dataset for every client. The demo supervisor stops and restarts A, B and the helper with matching sizes, fresh credentials, empty arrays and new preprocessing. The active dataset changes; old dataset files remain on disk until deliberately removed. OT contexts are also recreated if OT mode is selected. The React page stays open and reconnects. This reset also occurs when applying the same sizes again.
 
 The local supervisor listens on port **4104** and restricts reset requests to the demo browser origins with a separate control token. Size controls require **npm run demo**; they are disabled when the frontend is started without that supervisor. Port 4104 can be changed with DUORAM_PORT_CONTROL.
 
-For optional initial environment settings, use DB_SIZE for the slot count and SLOT_BITS for the block width, keeping their product within the demo's database-size range. For example:
+On the first launch of a new dataset, for optional initial environment settings, use DB_SIZE for the slot count and SLOT_BITS for the block width, keeping their product within the demo's database-size range. For example:
 
 ```powershell
 $env:DB_SIZE = '512'
@@ -42,7 +42,7 @@ $env:SLOT_BITS = '1024'
 npm run demo
 ```
 
-The database remains in memory. Stop with **Ctrl+C**; restart the complete demo together to reset its state. Restart an older running demo after installing this update.
+Stop with **Ctrl+C** and run **npm run demo** again to restore the active dataset and last published snapshot. The launcher saves the active geometry in **data/demo/active.json**, with separate A/B/helper directories under a dataset identifier. Saved dimensions take precedence; conflicting dimension overrides are rejected. Restart an older running version after installing this update: data held only in that older process's memory cannot be recovered automatically.
 
 The **DPF preprocessing** button selects **Third-party triples** (default) or **OT based triples** for both DPF generation and the write-once gate. Switching preserves stored posts and discards unused old-mode preprocessing. The helper remains online in both modes.
 
@@ -50,156 +50,157 @@ The page displays the logical database size and slot size in **bits**, the slot 
 
 Private reads/writes target the one-passive-corrupted-party, no-collusion model. Clicking Publish explicitly discloses the current contents to both database servers and the client. It does **not** hide browser IP addresses, connection timing, or other network identity metadata. Anonymous posting needs a separate transport design. The complete handwritten cryptographic composition has not been independently audited; the local launcher explicitly enables the research prototype on loopback HTTP.
 
-## Run on separate machines
+## Remote setup: Windows laptop and Ubuntu servers
 
-### Placement and network addresses
+| Role | Machine | Port |
+| --- | --- | ---: |
+| Server A | Ubuntu: 172.27.21.172 | 4101 |
+| Server B | Ubuntu: 172.27.21.173 | 4102 |
+| Helper | Windows laptop: LAPTOP_IP | 4103 |
+| React frontend | Same Windows laptop | 5173 |
 
-Use **two database servers plus a separate helper machine**:
+Use the laptop's LAN/VPN IPv4 address that both Ubuntu servers can reach. The browser connects directly to both Ubuntu servers. The helper remains on the laptop in both preprocessing modes and must stay in a separate trust boundary from A and B.
 
-| Role | Example IP | TCP port | What it runs |
-| --- | --- | ---: | --- |
-| Server 0 / A | 10.0.0.10 | 4101 | Database share A and coordinator |
-| Server 1 / B | 10.0.0.11 | 4102 | Database share B |
-| Helper / dealer | 10.0.0.12 | 4103 | Correlations, blind copies and online cancellation |
-| React frontend | 10.0.0.10 by default | 5173 | HTTPS static frontend; may instead use a trusted client host |
+The commands below use Windows project path `C:\IIT Kanpur\Thesis\c3ihub` and Ubuntu project path `~/c3ihub/c3ihub-internship`. Adjust paths and the example SSH username `rishabh` if necessary. Use the same project version on all machines.
 
-Replace these example IPs with your reachable addresses. Both database servers are configured with the other server's URL and the helper's URL. The browser must be able to reach both database servers directly.
+### 1. Install project dependencies
 
-**Keep the helper in a separate trust boundary from both A and B.** A separate process or container on the same administrator-controlled server does not provide that separation. Combining the helper with either database server exposes the masks needed to recover the other database share. If you have only two machines, the current blinded-read protocol cannot provide its stated security model with the helper colocated on one of them. Use another computer for the helper; the original paper's helper-free two-party CSPIR protocol is not implemented here. OT preprocessing still needs the online helper.
+Use Node.js 24 with npm on all machines. The Windows setup machine also needs the OpenSSL executable for certificate generation. Run the laptop commands in **native PowerShell**.
 
-Allow browser clients to reach A:4101, B:4102 and the frontend:5173. Allow A/B to reach each other's service ports and helper:4103. Restrict the helper port to the two database servers. The loopback demo reset service on port 4104 is not used in this deployment.
+**Windows laptop:**
 
-### 1. Install the same code and dependencies
-
-Put the same version of this project on all three backend machines and the frontend/test host. From the project root on each:
-
-```sh
-npm ci
+```powershell
+Set-Location -LiteralPath 'C:\IIT Kanpur\Thesis\c3ihub'
+npm.cmd ci --include=dev
 ```
 
-Use Node.js 20.19+ or 22.12+. The trusted setup machine also needs **OpenSSL 3.x** available as `openssl`; `DUORAM_OPENSSL` can select its executable path.
+**Each Ubuntu server:**
 
-### 2. Generate separate TLS credentials and role configurations
-
-On a trusted setup machine, from the project root:
-
-```sh
-npm run setup:remote -- --a-ip 10.0.0.10 --b-ip 10.0.0.11 --helper-ip 10.0.0.12
+```bash
+cd ~/c3ihub/c3ihub-internship
+npm ci --include=dev
 ```
 
-To host React on another trusted machine, append `--client-ip YOUR_CLIENT_HOST_IP`. Use literal IPs. The generator creates an offline research CA, independent TLS keys/certificates for each role, one A/B peer token, and distinct helper tokens for A and B. Certificates contain the specified IPs as subject alternative names and expire after 30 days.
+### 2. Generate credentials once, on the laptop
 
-The generated `deploy/remote/` directory is ignored by Git. Generation refuses to overwrite an existing directory. Keep a working credential set; use `--out deploy/remote-next` for a new set, then preserve those generated paths on each host and use corresponding node --env-file launch commands; the npm remote:* scripts assume deploy/remote/. Generating a new set requires redistributing all matching credentials and restarting every party.
+Set DUORAM_OPENSSL to your installed Windows OpenSSL path. Enter the reachable laptop IP; it is used for both the helper and frontend certificates.
 
-**Distribute only the assigned folders**, preserving paths relative to the project root:
-
-| Destination | Folder(s) to copy |
-| --- | --- |
-| Server 0 / A | `deploy/remote/a/` |
-| Server 1 / B | `deploy/remote/b/` |
-| Helper machine | `deploy/remote/helper/` |
-| Frontend host (A by default) | `deploy/remote/client/` |
-| Browser/test machine | `deploy/remote/check/` |
-
-Create `deploy/remote/` on each destination before copying the assigned folder there. Use a private transfer method such as SCP. Keep `offline-ca/`, especially its signing key, offline; do not copy the entire generated directory onto any online party. A's configuration contains only A's helper token; B's contains only B's. The helper has both helper tokens but no A/B peer token. The frontend and check configurations contain no MPC authentication tokens.
-
-Certificates used with IP URLs must match those IPs, and callers must trust their issuer. Node verifies the certificate chain and server identity; these launchers retain that verification. [Node TLS documentation](https://nodejs.org/api/tls.html#tlscheckserveridentityhostname-cert)
-
-### 3. Start the helper, B and A
-
-Run each command in a separate terminal on its assigned machine, from the project root:
-
-```sh
-# Helper machine first
-npm run remote:helper
+```powershell
+$env:DUORAM_OPENSSL = 'C:\Program Files\OpenSSL-Win64\bin\openssl.exe'
+$duoramHelperIp = Read-Host 'Laptop LAN/VPN IPv4 reachable from both servers'
+npm.cmd run setup:remote -- --a-ip 172.27.21.172 --b-ip 172.27.21.173 --helper-ip "$duoramHelperIp" --client-ip "$duoramHelperIp"
 ```
 
-```sh
-# Server 1 / B second
+The generator creates matching environment files, separate TLS certificates and per-party authentication tokens in `deploy/remote/`. Generate once and distribute that set; independently generated sets will not authenticate with each other. Existing credentials are not overwritten. Certificates expire after 30 days.
+
+### 3. Copy only each server's assigned folder
+
+Run in the same laptop PowerShell window:
+
+```powershell
+ssh rishabh@172.27.21.172 "mkdir -p ~/c3ihub/c3ihub-internship/deploy/remote"
+ssh rishabh@172.27.21.173 "mkdir -p ~/c3ihub/c3ihub-internship/deploy/remote"
+scp -r .\deploy\remote\a "rishabh@172.27.21.172:c3ihub/c3ihub-internship/deploy/remote/"
+scp -r .\deploy\remote\b "rishabh@172.27.21.173:c3ihub/c3ihub-internship/deploy/remote/"
+```
+
+The laptop uses the `helper/`, `client/` and `check/` folders. Keep the CA signing key in `offline-ca/` and the extra A/B private credential copies offline when operating the helper. The frontend configuration contains public endpoint URLs, not backend authentication tokens.
+
+Allow connections from the laptop to A:4101 and B:4102, between the database servers as required, and from both database servers to laptop:4103. A working SSH connection alone does not establish the reverse connection required by the helper.
+
+If Windows Firewall blocks incoming helper connections, run this once in **Administrator PowerShell**:
+
+```powershell
+New-NetFirewallRule -DisplayName 'DUORAM helper 4103' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 4103 -RemoteAddress 172.27.21.172,172.27.21.173 -Profile Any
+```
+
+If additional computers will open the frontend, also allow those clients to reach laptop:5173.
+
+### 4. Start the helper, then B, then A
+
+Keep each command running in its own terminal.
+
+**First, Windows laptop / helper:**
+
+```powershell
+Set-Location -LiteralPath 'C:\IIT Kanpur\Thesis\c3ihub'
+npm.cmd run remote:helper
+```
+
+**Second, Ubuntu B (172.27.21.173):**
+
+```bash
+cd ~/c3ihub/c3ihub-internship
 npm run remote:b
 ```
 
-```sh
-# Server 0 / A last
+**Third, Ubuntu A (172.27.21.172):**
+
+```bash
+cd ~/c3ihub/c3ihub-internship
 npm run remote:a
 ```
 
-These scripts load the assigned `server.env`. Use clean terminals: pre-existing environment variables override Node's env-file values. The generated configuration contains:
+Each launcher loads its assigned `server.env`. Use clean terminals because pre-existing environment variables override env-file values. The generated A/B configurations point to each other's HTTPS URLs and the laptop helper. They explicitly enable research mode over verified TLS; the handwritten protocol remains unaudited.
 
-| Setting | A | B | Helper |
-| --- | --- | --- | --- |
-| `DUORAM_HOST` | 0.0.0.0 | 0.0.0.0 | 0.0.0.0 |
-| `DUORAM_PEER_URL` | https://10.0.0.11:4102 | https://10.0.0.10:4101 | Not needed |
-| `DUORAM_DEALER_URL` | https://10.0.0.12:4103 | https://10.0.0.12:4103 | Not needed |
-| `DB_SIZE` | 1024 slots | 1024 slots | 1024 slots |
-| `SLOT_BITS` | 1024 | 1024 | 1024 |
-| `DUORAM_ALLOWED_ORIGINS` | https://10.0.0.10:5173 | https://10.0.0.10:5173 | Not needed |
-| TLS certificate/key/CA paths | A's files | B's files | Helper's files |
+### 5. Build and start the frontend on Windows
 
-IPv6 configuration uses `::` for the listener and bracketed IP URLs. For a different frontend IP or port, update both servers' allowed origin and the frontend/check configurations consistently. An origin includes scheme and port.
-
-The generated A/B files explicitly set `ENABLE_ONLINE_ORAM=1` and `DUORAM_RESEARCH_MODE=1`. The latter permits this **unaudited research protocol** outside the loopback test gate and requires HTTPS for both peer and helper traffic. Default launches remain disabled without an opt-in; `protocolValidated` and `secureOram` remain false. This setting is not an independent security validation.
-
-### 4. Build and serve the React frontend over HTTPS
-
-On the frontend host, with only its assigned client bundle:
-
-```sh
-npm run remote:client:build
-npm run remote:client
-```
-
-The build uses the public A/B HTTPS URLs in `client.env`. The launcher serves only the built `dist/` files over HTTPS. Backend tokens are never embedded in the React build.
-
-On the browser machine, trust `deploy/remote/check/ca.pem` as your research CA. For Windows, after copying the check bundle to the project root, install it in the current user's trusted-root store:
+In another laptop PowerShell terminal:
 
 ```powershell
-certutil -user -addstore Root deploy/remote/check/ca.pem
+Set-Location -LiteralPath 'C:\IIT Kanpur\Thesis\c3ihub'
+certutil.exe -user -addstore Root .\deploy\remote\check\ca.pem
+npm.cmd run remote:client:build
+npm.cmd run remote:client
 ```
 
-For other operating systems or browsers with their own certificate store, import the same CA through that store. Only install the CA certificate, not the signing key. The command-line check below instead reads this CA directly and does not require changing the system trust store.
+The certificate import is a one-time step for the generated CA. A browser with its own certificate store may need the same CA imported there.
 
-Open **https://10.0.0.10:5173** (or your chosen frontend IP). The UI must use HTTPS on a remote address so browser cryptography is available. Wait for at least one ready DPF set; filling all 100 is unnecessary.
+Open **https://LAPTOP_IP:5173**, using the IP entered during setup. The frontend build embeds A's URL `https://172.27.21.172:4101` and B's URL `https://172.27.21.173:4102`. Rebuild the frontend whenever these URLs change.
 
-The preprocessing-mode button still works across machines and applies to all clients. The browser size/reset controls are disabled for this deployment because the loopback supervisor cannot restart remote processes. To resize remotely, stop A, B and the helper, edit `DB_SIZE` and `SLOT_BITS` identically in all three role files, then start helper, B and A again. This clears all posts, blinds, OT contexts and preprocessing. The frontend discovers the new dimensions through status polling; no frontend rebuild is needed unless endpoint URLs change.
+The remote helper launcher runs only the helper, and the frontend launcher serves only the built React files. `npm run demo` and `npm run dev` are separate single-machine launchers that start A and B locally; use the `remote:*` commands above for this deployment.
 
-### 5. Test the distributed system
+### 6. Test through the browser
 
-From the test machine, with only `deploy/remote/check/` and the project code:
+1. Wait until both servers are ready and at least one DPF set is available. The queue does not need to reach 100.
+2. Select an unused index, enter ASCII text and click **Write once**. The text box clears after a successful write.
+3. Read that index and confirm the text matches. Open another browser tab and read the same index there.
+4. Attempt another write at the occupied index. It must be refused, and the original text must remain.
+5. Switch the preprocessing button to **OT based triples**. Wait for a fresh ready set, then repeat the read/write steps at another unused index. The first OT setup can take longer.
+6. Click **Publish** and confirm that the scrollable view includes all indices, the posts and the empty slots.
+7. Write at another unused index after publication. A private read must return the new text; the existing published view stays unchanged until **Publish** is clicked again.
 
-```sh
-npm run check:remote -- --index 0 --text "First remote post" --mode dealer
-npm run check:remote -- --index 1 --text "OT remote post" --mode ot
-```
+Each successful write permanently occupies its slot in that dataset, including across restarts and for an empty-string post. Choose fresh indices for subsequent tests.
 
-The check uses HTTPS with CA and IP verification enabled. It checks both server roles/dimensions, browser CORS permissions and preprocessing readiness, then performs:
+### Restarting and changing sizes
 
-1. A private read confirming the chosen slot is empty.
-2. A write of the supplied ASCII text.
-3. A private read verifying the exact text.
-4. An attempted overwrite, which must be refused.
-5. Another read confirming the original text was preserved.
+Stop all three backend parties, then start **helper, B and A**, using the same launch commands and data directories. Shares, blinds and published copies are restored; incomplete transactions are resolved before operations are enabled. DPF queues, multiplication correlations and OT contexts are recreated. Restarting only one backend party breaks the shared process lifetime. To test persistence, write and publish a post, restart all three parties, reload the browser and confirm the saved publication and a private read both return that post.
 
-A successful run prints `PASS`. It leaves its post in the selected slot; use a fresh index for every subsequent run. It never attempts its initial write if that slot is already occupied. `--mode` changes the global preprocessing source; OT mode can take longer initially because it performs base OT setup. Omit `--mode` to test the current source. The check requires no peer/helper tokens and does not receive either server's full database-share array.
+Browser size/reset controls are disabled in remote deployment. Existing files require matching dimensions. To deliberately start an empty dataset with new sizes, stop all three parties, set matching `DB_SIZE` and `SLOT_BITS` values in their `server.env` files, and set each party's `DUORAM_DATA_DIR` to a new, separate empty directory. Preserve the previous directories as a matched set, then restart all three parties. The UI discovers the new dimensions through status polling. The preprocessing-mode button continues to work remotely and preserves the live database.
 
-For a browser check, open two tabs or client machines, write at an unused index, read the same text from the other client, and confirm that a second write to that index is rejected.
+## Persistent storage and recovery
 
-For the existing focused local checks:
+No additional database library is required. `server/state-store.js` uses Node's filesystem and SHA-256 APIs. Run the launch commands from the repository directory so relative paths resolve consistently.
 
-```sh
-npm run test:crypto
-```
+| Party | Default remote directory | Saved live state |
+| --- | --- | --- |
+| A | `data/a/` on server A | Its database XOR share, its blind, and its cached blinded B share |
+| B | `data/b/` on server B | Its database XOR share, its blind, and its cached blinded A share |
+| Helper | `data/helper/` on the laptop | Both blind arrays, without database shares |
 
-Those local checks exercise DPF correctness and read/write behavior; the `check:remote` commands exercise your actual configured network endpoints.
+Set **DUORAM_DATA_DIR** separately in each party's environment to choose another local path. Existing remote environment files work without modification through these defaults. The local demo instead manages dataset directories under **data/demo/**; **DUORAM_DEMO_DATA_DIR** can move that root. Data directories are excluded from Git.
 
-### Troubleshooting
+Each directory contains immutable binary snapshot generations, a checksummed append-only **commit-journal.log**, and a process lock. Snapshots record the database identity, transaction identity, committed version, slot count and slot width. They store the complete arrays as raw bytes. A and B also keep separate **published-*.bin** files containing plaintext only after an explicit Publish; these files never supply private reads or writes.
 
-- **Connection refused or timeout:** verify the IPs, listening ports, firewall rules, and the helper/B/A startup order.
-- **Certificate errors:** check that the URL IP matches the certificate SAN, that the certificate has not expired, and that `ca.pem` is the matching trusted issuer. Retain verification rather than disabling it.
-- **Browser fetch/CORS errors:** confirm the exact HTTPS frontend origin in both A/B role files, import the CA into the browser's trust store, and rebuild React if backend URLs changed.
-- **Operations disabled:** check the explicit research opt-in, enable flag, TLS files and per-role credentials in the correct environment file.
-- **Preprocessing errors:** verify matching dimensions and reachable helper HTTPS; each database server must have its own helper token.
-- **Process changed, ambiguous commit or restart required:** stop and restart all three backend parties together. Restarting just one loses consistency with the others.
+For a write, every participant first writes and flushes its next live snapshot and prepare record. A then flushes a commit decision before asking the helper and B to commit. A acknowledges success only after all three commits, including its own, are durable. Refused writes follow the same path because their blind refresh still changes the shares. Publication uses the corresponding two-participant A/B transaction.
+
+At a joint restart, A compares participant identities and versions, completes transactions with a durable commit decision, and aborts prepared transactions with no commit decision. Operations stay disabled until all live states agree and both servers have joined helper recovery. A truncated final journal record is discarded; invalid checksums, missing referenced snapshots, conflicting dataset identities and mismatched dimensions cause startup to fail closed. A lost single participant's state must be restored from matching backups, rather than replaced with zero arrays.
+
+Prepared DPFs, triples and OT contexts are **not persisted or reused**. They are regenerated with fresh randomness after restart. An operation interrupted before its response can have an uncertain client outcome; after recovery, read its index to learn whether it committed.
+
+Back up all three parties only after stopping them together, keeping their directories separate and labelled as one matching backup set. Protect the helper's blind files as well as database-share files. Published snapshots intentionally contain public post text. File permissions are restricted where supported, but storage is not encrypted at rest. Hashes detect accidental corruption, not malicious disk modification or coordinated rollback.
+
+This demo retains old snapshot generations and the full journal, including aborted prepares. Disk usage therefore grows by O(NB) per write and by O(NB) per publish at each participating server, with O(NB) snapshot I/O per such operation; reads do not write snapshots. There is no compaction yet. POSIX data files, journals and directory entries are flushed; Windows flushes files and journals, but Node does not provide the same directory-fsync guarantee. Recovery is tested for process interruption; power-loss guarantees also depend on the filesystem and storage hardware.
 
 ## Default sizes (in bits)
 
@@ -261,8 +262,8 @@ Publication intentionally makes the current database contents available to **bot
 1. React sends `POST /api/publish` to server A. Publishing does not require a prepared DPF set.
 2. A serializes publishing in the same operation queue as reads and writes. This prevents a live write from changing either share during the exchange.
 3. A copies its current database share and sends it to B through the authenticated `/internal/publish/exchange` route. B checks the peer process identity, protocol version, database dimensions, database version and publication identifier. The full share's hexadecimal encoding must have exactly the expected byte length.
-4. B copies its own share, XORs the two copies and stores a separate reconstructed snapshot. It returns its share and the snapshot's SHA-256 digest to A.
-5. A reconstructs the database independently, checks that the identifier/version/dimensions match and that both reconstructed databases have the same SHA-256 digest, then stores its own separate snapshot.
+4. B copies its own share, XORs the two copies and durably prepares a separate reconstructed snapshot. It returns its share and the snapshot's SHA-256 digest to A.
+5. A reconstructs the database independently, checks the identifier/version/dimensions and matching SHA-256 digest, durably prepares its snapshot and records a commit decision. A asks B to commit through `/internal/publish/commit`, then commits its own separate snapshot.
 6. A returns the reconstructed database, encoded as hexadecimal, to the browser. React decodes each fixed-size block into its occupied marker, length and ASCII text and displays all indices.
 
 Server-to-server traffic uses the existing authenticated transport: HTTPS in the separate-host deployment and loopback HTTP in the local demo. The helper does not participate in publication. Interrupted peer responses are reported as errors; publishing does not modify the live database shares, blinds or cached blinded shares.
@@ -273,7 +274,7 @@ Server-to-server traffic uses the existing authenticated transport: HTTPS in the
 - Normal `/api/access` and `/api/insert` operations continue through the MPC protocol using the **original XOR-shared database**. They never read or update the reconstructed snapshot.
 - Later writes are visible through private reads immediately, but appear in the published view only after another explicit **Publish**.
 - Every publish exchanges the current shares again. Each server keeps only its latest published copy; there is no snapshot history or publish-cache optimization.
-- Restarting the backend processes clears their in-memory published copies along with the database. Changing dimensions through the local reset controls also clears the displayed snapshot.
+- Restarting all backend processes restores the last committed published snapshot. Reloading the page fetches this existing snapshot through `GET /api/published`; it does not trigger a new reconstruction. Changing dimensions through the local reset controls starts a new dataset and clears the displayed snapshot.
 
 Publishing transfers full database-sized messages and needs O(NB) communication and computation for N slots of B bytes, plus an extra NB-byte plaintext snapshot on each database server. The compact communication claims for private ORAM reads/writes exclude this explicit publication operation.
 
@@ -372,7 +373,7 @@ A prepared read performs no online OT or shared multiplication. It scans local a
 2. `run('insert')` in `src/main.jsx` creates fresh XOR shares of the index and the entire block. It sends B's shares and private result token to `POST /api/share`, then A's shares to `POST /api/insert`. Each server receives only its own shares.
 3. A serializes the operation with other clients and reserves fresh preprocessing. Both servers run the same private read procedure to obtain shares of the old block, then evaluate the secret write-once gate described below. Neither server reconstructs the old text or occupied bit.
 4. Each server forms three slot-width correction contributions from its expanded-leaf reductions and its conditional delta share. A/B exchange contributions and combine them into three final corrections. They locally stage the database, blind and cached-copy updates; the helper receives only the two blind corrections and stages its own blind updates.
-5. A commits the helper and B before applying its own staged state. This coordination is in `runCoordinatorOperation()` in `server/server.js`. The same path runs for accepted and refused writes; an occupied slot receives a zero reconstructed delta and keeps its original contents.
+5. A, B and the helper flush their staged arrays and prepare records to disk. A flushes its commit decision, commits the helper and B, then commits its own staged state. This coordination is in `runCoordinatorOperation()` in `server/server.js`. The same path runs for accepted and refused writes; an occupied slot receives a zero reconstructed delta and keeps its original contents.
 6. The browser retrieves B's result with `readServerShare()`, checks the validity bit and XORs the acceptance shares. On success it displays the submitted text and **clears the text input**. On refusal or failure it displays the error and **preserves the text input**. Two clients competing for the same empty slot cannot both succeed because A serializes the occupied check and update.
 
 A also starts preparing the next access in the background. Writes do not send plaintext text, reconstructed occupancy or a full database array between servers.
@@ -413,7 +414,7 @@ B: D_B ^= u_Read,B
    cached_B ^= u_Read,B XOR u_Blind0,B
 ```
 
-Only the two blind-component corrections go to the helper; it refreshes its own blind copies locally. All states are staged before commit. Ambiguous commit failures close the runtime gate and require restarting all three processes. Server A serializes clients, making the occupied check and update atomic for cooperating servers.
+Only the two blind-component corrections go to the helper; it refreshes its own blind copies locally. All states are durably staged before commit. Ambiguous commit failures close the runtime gate and require restarting all three processes; recovery replays A's recorded commit decision. Server A serializes clients, making the occupied check and update atomic for cooperating servers.
 
 Reference: [DUORAM, UPDATE and REFRESHBLINDS](https://www.usenix.org/system/files/usenixsecurity23-vadapalli.pdf). The secret conditional write-once gate is an application extension.
 
@@ -428,6 +429,6 @@ For N slots and B bytes per block, local scans and full expanded storage cost O(
 - Writes are conditional, immutable-slot inserts. This adds an online multiplication round beyond the underlying read-modify-update protocol.
 - Browser clients reconstruct results; operations and preprocessing are serialized using a replenished queue of up to 100 prepared sets.
 - The helper participates online in both modes. OT-based preprocessing does not turn this into the paper's two-party CSPIR construction.
-- This is an in-memory demo with passive-security assumptions, without independent proof of the complete composition or network anonymity.
+- This demo adds durable snapshots and transaction recovery, while retaining passive-security assumptions and lacking an independent proof of the complete composition or network anonymity.
 
 Reference: Vadapalli, Henry and Goldberg, [DUORAM: A Bandwidth-Efficient Distributed ORAM for 2- and 3-Party Computation](https://www.usenix.org/system/files/usenixsecurity23-vadapalli.pdf), USENIX Security 2023.
