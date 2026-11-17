@@ -11,7 +11,14 @@
     "server:b": "node server/server.js b",
     "client": "vite --host 0.0.0.0",
     "test:crypto": "node --test --test-concurrency=1 test/crypto-protocol.test.js test/server-gate.test.js",
-    "build": "vite build"
+    "build": "vite build",
+    "setup:remote": "node scripts/setup-remote.js",
+    "remote:a": "node --env-file=deploy/remote/a/server.env server/server.js a",
+    "remote:b": "node --env-file=deploy/remote/b/server.env server/server.js b",
+    "remote:helper": "node --env-file=deploy/remote/helper/server.env server/dealer.js",
+    "remote:client:build": "node --env-file=deploy/remote/client/client.env node_modules/vite/bin/vite.js build",
+    "remote:client": "node --env-file=deploy/remote/client/client.env scripts/serve-client.js",
+    "check:remote": "node --env-file=deploy/remote/check/check.env scripts/check-remote.js"
   },
   "dependencies": {
     "@vitejs/plugin-react": "6.1.1",

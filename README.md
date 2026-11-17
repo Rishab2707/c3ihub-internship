@@ -48,7 +48,158 @@ The **DPF preprocessing** button selects **Third-party triples** (default) or **
 
 The page displays the logical database size and slot size in **bits**, the slot count, and the **prepared DPF queue length** reported by both database servers. One ready set contains three random DPFs and serves one access; the queue holds up to **100 ready sets (300 random DPFs)**. It refills sequentially in the background; an access can start as soon as one set is ready. The display refreshes with the existing server-status polling and indicates when the next set is being prepared.
 
-This demo hides indices and contents under the one-passive-corrupted-party, no-collusion model. It does **not** hide browser IP addresses, connection timing, or other network identity metadata. Anonymous posting needs a separate transport design. The complete handwritten cryptographic composition has not been independently audited; the local launcher explicitly enables the research prototype on loopback HTTP.
+Private reads/writes target the one-passive-corrupted-party, no-collusion model. Clicking Publish explicitly discloses the current contents to both database servers and the client. It does **not** hide browser IP addresses, connection timing, or other network identity metadata. Anonymous posting needs a separate transport design. The complete handwritten cryptographic composition has not been independently audited; the local launcher explicitly enables the research prototype on loopback HTTP.
+
+## Run on separate machines
+
+### Placement and network addresses
+
+Use **two database servers plus a separate helper machine**:
+
+| Role | Example IP | TCP port | What it runs |
+| --- | --- | ---: | --- |
+| Server 0 / A | 10.0.0.10 | 4101 | Database share A and coordinator |
+| Server 1 / B | 10.0.0.11 | 4102 | Database share B |
+| Helper / dealer | 10.0.0.12 | 4103 | Correlations, blind copies and online cancellation |
+| React frontend | 10.0.0.10 by default | 5173 | HTTPS static frontend; may instead use a trusted client host |
+
+Replace these example IPs with your reachable addresses. Both database servers are configured with the other server's URL and the helper's URL. The browser must be able to reach both database servers directly.
+
+**Keep the helper in a separate trust boundary from both A and B.** A separate process or container on the same administrator-controlled server does not provide that separation. Combining the helper with either database server exposes the masks needed to recover the other database share. If you have only two machines, the current blinded-read protocol cannot provide its stated security model with the helper colocated on one of them. Use another computer for the helper; the original paper's helper-free two-party CSPIR protocol is not implemented here. OT preprocessing still needs the online helper.
+
+Allow browser clients to reach A:4101, B:4102 and the frontend:5173. Allow A/B to reach each other's service ports and helper:4103. Restrict the helper port to the two database servers. The loopback demo reset service on port 4104 is not used in this deployment.
+
+### 1. Install the same code and dependencies
+
+Put the same version of this project on all three backend machines and the frontend/test host. From the project root on each:
+
+```sh
+npm ci
+```
+
+Use Node.js 20.19+ or 22.12+. The trusted setup machine also needs **OpenSSL 3.x** available as `openssl`; `DUORAM_OPENSSL` can select its executable path.
+
+### 2. Generate separate TLS credentials and role configurations
+
+On a trusted setup machine, from the project root:
+
+```sh
+npm run setup:remote -- --a-ip 10.0.0.10 --b-ip 10.0.0.11 --helper-ip 10.0.0.12
+```
+
+To host React on another trusted machine, append `--client-ip YOUR_CLIENT_HOST_IP`. Use literal IPs. The generator creates an offline research CA, independent TLS keys/certificates for each role, one A/B peer token, and distinct helper tokens for A and B. Certificates contain the specified IPs as subject alternative names and expire after 30 days.
+
+The generated `deploy/remote/` directory is ignored by Git. Generation refuses to overwrite an existing directory. Keep a working credential set; use `--out deploy/remote-next` for a new set, then preserve those generated paths on each host and use corresponding node --env-file launch commands; the npm remote:* scripts assume deploy/remote/. Generating a new set requires redistributing all matching credentials and restarting every party.
+
+**Distribute only the assigned folders**, preserving paths relative to the project root:
+
+| Destination | Folder(s) to copy |
+| --- | --- |
+| Server 0 / A | `deploy/remote/a/` |
+| Server 1 / B | `deploy/remote/b/` |
+| Helper machine | `deploy/remote/helper/` |
+| Frontend host (A by default) | `deploy/remote/client/` |
+| Browser/test machine | `deploy/remote/check/` |
+
+Create `deploy/remote/` on each destination before copying the assigned folder there. Use a private transfer method such as SCP. Keep `offline-ca/`, especially its signing key, offline; do not copy the entire generated directory onto any online party. A's configuration contains only A's helper token; B's contains only B's. The helper has both helper tokens but no A/B peer token. The frontend and check configurations contain no MPC authentication tokens.
+
+Certificates used with IP URLs must match those IPs, and callers must trust their issuer. Node verifies the certificate chain and server identity; these launchers retain that verification. [Node TLS documentation](https://nodejs.org/api/tls.html#tlscheckserveridentityhostname-cert)
+
+### 3. Start the helper, B and A
+
+Run each command in a separate terminal on its assigned machine, from the project root:
+
+```sh
+# Helper machine first
+npm run remote:helper
+```
+
+```sh
+# Server 1 / B second
+npm run remote:b
+```
+
+```sh
+# Server 0 / A last
+npm run remote:a
+```
+
+These scripts load the assigned `server.env`. Use clean terminals: pre-existing environment variables override Node's env-file values. The generated configuration contains:
+
+| Setting | A | B | Helper |
+| --- | --- | --- | --- |
+| `DUORAM_HOST` | 0.0.0.0 | 0.0.0.0 | 0.0.0.0 |
+| `DUORAM_PEER_URL` | https://10.0.0.11:4102 | https://10.0.0.10:4101 | Not needed |
+| `DUORAM_DEALER_URL` | https://10.0.0.12:4103 | https://10.0.0.12:4103 | Not needed |
+| `DB_SIZE` | 1024 slots | 1024 slots | 1024 slots |
+| `SLOT_BITS` | 1024 | 1024 | 1024 |
+| `DUORAM_ALLOWED_ORIGINS` | https://10.0.0.10:5173 | https://10.0.0.10:5173 | Not needed |
+| TLS certificate/key/CA paths | A's files | B's files | Helper's files |
+
+IPv6 configuration uses `::` for the listener and bracketed IP URLs. For a different frontend IP or port, update both servers' allowed origin and the frontend/check configurations consistently. An origin includes scheme and port.
+
+The generated A/B files explicitly set `ENABLE_ONLINE_ORAM=1` and `DUORAM_RESEARCH_MODE=1`. The latter permits this **unaudited research protocol** outside the loopback test gate and requires HTTPS for both peer and helper traffic. Default launches remain disabled without an opt-in; `protocolValidated` and `secureOram` remain false. This setting is not an independent security validation.
+
+### 4. Build and serve the React frontend over HTTPS
+
+On the frontend host, with only its assigned client bundle:
+
+```sh
+npm run remote:client:build
+npm run remote:client
+```
+
+The build uses the public A/B HTTPS URLs in `client.env`. The launcher serves only the built `dist/` files over HTTPS. Backend tokens are never embedded in the React build.
+
+On the browser machine, trust `deploy/remote/check/ca.pem` as your research CA. For Windows, after copying the check bundle to the project root, install it in the current user's trusted-root store:
+
+```powershell
+certutil -user -addstore Root deploy/remote/check/ca.pem
+```
+
+For other operating systems or browsers with their own certificate store, import the same CA through that store. Only install the CA certificate, not the signing key. The command-line check below instead reads this CA directly and does not require changing the system trust store.
+
+Open **https://10.0.0.10:5173** (or your chosen frontend IP). The UI must use HTTPS on a remote address so browser cryptography is available. Wait for at least one ready DPF set; filling all 100 is unnecessary.
+
+The preprocessing-mode button still works across machines and applies to all clients. The browser size/reset controls are disabled for this deployment because the loopback supervisor cannot restart remote processes. To resize remotely, stop A, B and the helper, edit `DB_SIZE` and `SLOT_BITS` identically in all three role files, then start helper, B and A again. This clears all posts, blinds, OT contexts and preprocessing. The frontend discovers the new dimensions through status polling; no frontend rebuild is needed unless endpoint URLs change.
+
+### 5. Test the distributed system
+
+From the test machine, with only `deploy/remote/check/` and the project code:
+
+```sh
+npm run check:remote -- --index 0 --text "First remote post" --mode dealer
+npm run check:remote -- --index 1 --text "OT remote post" --mode ot
+```
+
+The check uses HTTPS with CA and IP verification enabled. It checks both server roles/dimensions, browser CORS permissions and preprocessing readiness, then performs:
+
+1. A private read confirming the chosen slot is empty.
+2. A write of the supplied ASCII text.
+3. A private read verifying the exact text.
+4. An attempted overwrite, which must be refused.
+5. Another read confirming the original text was preserved.
+
+A successful run prints `PASS`. It leaves its post in the selected slot; use a fresh index for every subsequent run. It never attempts its initial write if that slot is already occupied. `--mode` changes the global preprocessing source; OT mode can take longer initially because it performs base OT setup. Omit `--mode` to test the current source. The check requires no peer/helper tokens and does not receive either server's full database-share array.
+
+For a browser check, open two tabs or client machines, write at an unused index, read the same text from the other client, and confirm that a second write to that index is rejected.
+
+For the existing focused local checks:
+
+```sh
+npm run test:crypto
+```
+
+Those local checks exercise DPF correctness and read/write behavior; the `check:remote` commands exercise your actual configured network endpoints.
+
+### Troubleshooting
+
+- **Connection refused or timeout:** verify the IPs, listening ports, firewall rules, and the helper/B/A startup order.
+- **Certificate errors:** check that the URL IP matches the certificate SAN, that the certificate has not expired, and that `ca.pem` is the matching trusted issuer. Retain verification rather than disabling it.
+- **Browser fetch/CORS errors:** confirm the exact HTTPS frontend origin in both A/B role files, import the CA into the browser's trust store, and rebuild React if backend URLs changed.
+- **Operations disabled:** check the explicit research opt-in, enable flag, TLS files and per-role credentials in the correct environment file.
+- **Preprocessing errors:** verify matching dimensions and reachable helper HTTPS; each database server must have its own helper token.
+- **Process changed, ambiguous commit or restart required:** stop and restart all three backend parties together. Restarting just one loses consistency with the others.
 
 ## Default sizes (in bits)
 
@@ -97,7 +248,36 @@ B stores: D_B, B_B, cached_B = D_A XOR B_A
 Helper stores: B_A, B_B
 ```
 
-Database shares, blinds and cached blinded shares are flat byte arrays, with slotBits / 8 consecutive bytes per slot (128 by default). They start at public zero. No full database or flag vector is sent during an online access. The helper receives neither index shares nor client value shares. Each server authenticates to it with a separate credential. Remote transport configuration requires HTTPS.
+Database shares, blinds and cached blinded shares are flat byte arrays, with slotBits / 8 consecutive bytes per slot (128 by default). They start at public zero. No full database or flag vector is sent during a private ORAM read/write. Explicit Publish requests exchange full database shares as described below. The helper receives neither index shares nor client value shares. Each server authenticates to it with a separate credential. Remote transport configuration requires HTTPS.
+
+## Publishing all posts
+
+Click **Publish** in the **Published posts** section to reconstruct the current database and display every index in a scrollable table. Never-written slots are labelled **Empty slot**; written empty strings are shown separately. A successful publish displays the number of posts and the snapshot version.
+
+Publication intentionally makes the current database contents available to **both database servers and the client**. The servers create this plaintext copy only in response to an explicit publish request.
+
+### Publish procedure
+
+1. React sends `POST /api/publish` to server A. Publishing does not require a prepared DPF set.
+2. A serializes publishing in the same operation queue as reads and writes. This prevents a live write from changing either share during the exchange.
+3. A copies its current database share and sends it to B through the authenticated `/internal/publish/exchange` route. B checks the peer process identity, protocol version, database dimensions, database version and publication identifier. The full share's hexadecimal encoding must have exactly the expected byte length.
+4. B copies its own share, XORs the two copies and stores a separate reconstructed snapshot. It returns its share and the snapshot's SHA-256 digest to A.
+5. A reconstructs the database independently, checks that the identifier/version/dimensions match and that both reconstructed databases have the same SHA-256 digest, then stores its own separate snapshot.
+6. A returns the reconstructed database, encoded as hexadecimal, to the browser. React decodes each fixed-size block into its occupied marker, length and ASCII text and displays all indices.
+
+Server-to-server traffic uses the existing authenticated transport: HTTPS in the separate-host deployment and loopback HTTP in the local demo. The helper does not participate in publication. Interrupted peer responses are reported as errors; publishing does not modify the live database shares, blinds or cached blinded shares.
+
+### Published copies and later operations
+
+- `GET /api/published` on **either A or B** returns that server's most recently published reconstructed snapshot. Before the first publication it returns 404.
+- Normal `/api/access` and `/api/insert` operations continue through the MPC protocol using the **original XOR-shared database**. They never read or update the reconstructed snapshot.
+- Later writes are visible through private reads immediately, but appear in the published view only after another explicit **Publish**.
+- Every publish exchanges the current shares again. Each server keeps only its latest published copy; there is no snapshot history or publish-cache optimization.
+- Restarting the backend processes clears their in-memory published copies along with the database. Changing dimensions through the local reset controls also clears the displayed snapshot.
+
+Publishing transfers full database-sized messages and needs O(NB) communication and computation for N slots of B bytes, plus an extra NB-byte plaintext snapshot on each database server. The compact communication claims for private ORAM reads/writes exclude this explicit publication operation.
+
+To check the feature manually, write a post, publish it, then write at another unused index. A private read must find the new post while the old published view stays unchanged. Publish again to include it. The existing HTTPS integration check also verifies matching reconstructed copies on A/B and continued read/write behavior after publication.
 
 ## Preprocessing MPCs and primitives
 
@@ -237,9 +417,11 @@ Only the two blind-component corrections go to the helper; it refreshes its own 
 
 Reference: [DUORAM, UPDATE and REFRESHBLINDS](https://www.usenix.org/system/files/usenixsecurity23-vadapalli.pdf). The secret conditional write-once gate is an application extension.
 
-For N slots and B bytes per block, local scans and full expanded storage cost O(NB). Online read communication is O(8B + log N) payload bits; writes add O(8B) masked multiplication bits and O(B) correction bytes. No online database-sized transfer is needed.
+For N slots and B bytes per block, local scans and full expanded storage cost O(NB). Online read communication is O(8B + log N) payload bits; writes add O(8B) masked multiplication bits and O(B) correction bytes. No database-sized transfer is needed for a private read/write; Publish intentionally performs a full exchange.
 
 ## Differences from DUORAM
+
+- Publish is an application feature that intentionally reconstructs and reveals the current database; it is separate from the private ORAM operations.
 
 - Indices are XOR-shared with XOR permutations instead of additive indices and cyclic shifts.
 - Cells are configurable, fixed-width XOR-shared blocks (1,024 bits by default) with a text header and AES-CTR leaf output conversion, rather than the default arithmetic words.

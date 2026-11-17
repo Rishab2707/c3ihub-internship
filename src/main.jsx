@@ -80,6 +80,9 @@ function App() {
   const [controlAvailable, setControlAvailable] = useState(false);
   const [configurationError, setConfigurationError] = useState(null);
   const [resetting, setResetting] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [publication, setPublication] = useState(null);
+  const [publishError, setPublishError] = useState(null);
   const resettingRef = useRef(false), statusGeneration = useRef(0);
   const { blockBytes, maxTextBytes, encodeTextBlock, decodeTextBlock, blockFromHex } = createBlockFormat(slotBits);
 
@@ -96,6 +99,7 @@ function App() {
 
   useEffect(() => {
     setIndex('0'); setValue(''); setResult(null);
+    setPublication(null); setPublishError(null);
   }, [slotBits, databaseSize]);
 
   useEffect(() => {
@@ -142,6 +146,7 @@ function App() {
     setResetting(true); resettingRef.current = true; statusGeneration.current++;
     setEnabled(false); setCanSwitch(false); setDatabaseOverview(null); setPreprocessingQueue(null);
     setResult(null); setConfigurationError(null); setStatus('Restarting all three parties...');
+    setPublication(null); setPublishError(null);
     try {
       const config = await requestConfiguration('POST', {
         databaseBits: 2 ** draftDatabaseExponent, slotBits: draftSlotBits, preprocessingMode,
@@ -154,6 +159,32 @@ function App() {
     } finally {
       resettingRef.current = false; setResetting(false);
     }
+  }
+
+  async function publish() {
+    setPublishing(true); setPublishError(null);
+    try {
+      const snapshot = await request(`${A}/api/publish`, 'POST', {});
+      const format = createBlockFormat(snapshot.blockBits);
+      if (!Number.isInteger(snapshot.size) || snapshot.size < 2 || snapshot.size > 16384 ||
+          snapshot.encoding !== 'hex' || typeof snapshot.database !== 'string' ||
+          snapshot.database.length !== snapshot.size * format.blockBytes * 2 || !/^[0-9a-f]+$/.test(snapshot.database)) {
+        throw new Error('Invalid published database response');
+      }
+      const posts = Array.from({ length: snapshot.size }, (_, index) => {
+        const start = index * format.blockBytes * 2;
+        try {
+          const block = format.blockFromHex(snapshot.database.slice(start, start + format.blockBytes * 2));
+          return { index, ...format.decodeTextBlock(block) };
+        } catch {
+          return { index, error: 'Cannot decode this slot' };
+        }
+      });
+      setPublication({ publicationId: snapshot.publicationId, size: snapshot.size, version: snapshot.version,
+        posts, postCount: posts.filter(post => post.occupied).length });
+    } catch (error) {
+      setPublishError(error.message);
+    } finally { setPublishing(false); }
   }
 
   async function switchPreprocessing() {
@@ -266,32 +297,54 @@ function App() {
         <h2>Database configuration</h2>
         <div className="configuration-fields">
           <label>Database size (bits)
-            <select value={draftDatabaseExponent} disabled={!controlAvailable || busy || switching || resetting} onChange={event => setDraftDatabaseExponent(Number(event.target.value))}>
+            <select value={draftDatabaseExponent} disabled={!controlAvailable || busy || switching || resetting || publishing} onChange={event => setDraftDatabaseExponent(Number(event.target.value))}>
               {DATABASE_BIT_EXPONENTS.map(exponent => <option key={exponent} value={exponent}>2^{exponent} = {(2 ** exponent).toLocaleString()} bits</option>)}
             </select>
           </label>
           <label>Slot size (bits)
-            <select value={draftSlotBits} disabled={!controlAvailable || busy || switching || resetting} onChange={event => setDraftSlotBits(Number(event.target.value))}>
+            <select value={draftSlotBits} disabled={!controlAvailable || busy || switching || resetting || publishing} onChange={event => setDraftSlotBits(Number(event.target.value))}>
               {SLOT_BIT_OPTIONS.map(bits => <option key={bits} value={bits}>{bits.toLocaleString()} bits</option>)}
             </select>
           </label>
         </div>
         <p className="configuration-preview">Selected sizes: {((2 ** draftDatabaseExponent) / draftSlotBits).toLocaleString()} slots, up to {draftSlotBits / 8 - 2} ASCII characters per post.</p>
-        <button className="secondary" disabled={!controlAvailable || busy || switching || resetting} onClick={applyConfiguration}>{resetting ? 'Restarting all parties...' : 'Apply sizes and restart'}</button>
+        <button className="secondary" disabled={!controlAvailable || busy || switching || resetting || publishing} onClick={applyConfiguration}>{resetting ? 'Restarting all parties...' : 'Apply sizes and restart'}</button>
         <p className="note">Applying sizes erases all posts and queued DPFs for every client, then restarts A, B and the helper. Slots = database bits / slot bits.</p>
         {!CONTROL && <p className="note">Start with npm run demo to enable size controls.</p>}
         {configurationError && <p className="configuration-error" role="alert">{configurationError}</p>}
       </div>
       <div className="preprocessing-mode">
-        <button className="secondary" aria-pressed={preprocessingMode === 'ot'} disabled={!canSwitch || busy || switching || resetting} onClick={switchPreprocessing}>
+        <button className="secondary" aria-pressed={preprocessingMode === 'ot'} disabled={!canSwitch || busy || switching || resetting || publishing} onClick={switchPreprocessing}>
           {switching ? 'Switching DPF preprocessing...' : `DPF preprocessing: ${preprocessingMode === 'dealer' ? 'Third-party triples' : 'OT based triples'}`}
         </button>
         <p className="note">Click to use {preprocessingMode === 'dealer' ? 'OT based triples' : 'third-party triples'} for DPF generation and the write-once check. The helper participates in blinded reads in both modes. Switching applies to all clients and preserves stored values.</p>
       </div>
       <label>Database index <span>0–{(databaseSize - 1).toLocaleString()}</span><input type="number" min="0" max={databaseSize - 1} value={index} onChange={event => setIndex(event.target.value)} /></label>
       <label>Post text <span>{value.length}/{maxTextBytes} ASCII characters</span><textarea rows="4" maxLength={maxTextBytes} value={value} onChange={event => setValue(event.target.value)} placeholder="Write a short post..." /></label>
-      <div className="actions"><button disabled={!enabled || busy || switching || resetting} onClick={() => run('access')}>{busy ? 'Working…' : 'Read text'}</button><button className="secondary" disabled={!enabled || busy || switching || resetting} onClick={() => run('insert')}>Write once</button></div>
+      <div className="actions"><button disabled={!enabled || busy || switching || resetting || publishing} onClick={() => run('access')}>{busy ? 'Working…' : 'Read text'}</button><button className="secondary" disabled={!enabled || busy || switching || resetting || publishing} onClick={() => run('insert')}>Write once</button></div>
       {result && <div className={`result ${result.error ? 'error' : ''}`}>{result.error || <><strong>{result.operation} complete</strong><div className="post-result">Slot {result.index}: {result.empty ? 'empty (never written)' : <pre className="post-text">{result.value || '(empty string)'}</pre>}</div></>}</div>}
+    </section>
+    <section className="card publication-card" aria-labelledby="publication-title">
+      <div className="publication-header">
+        <h2 id="publication-title">Published posts</h2>
+        <button disabled={!canSwitch || busy || switching || resetting || publishing} onClick={publish}>{publishing ? 'Publishing...' : 'Publish'}</button>
+      </div>
+      <p className="note">Publish shares all current posts with both servers and displays a snapshot here. Reads and writes continue on the XOR-shared database. Publish again to include later posts.</p>
+      {publishError && <p className="configuration-error" role="alert">{publishError}</p>}
+      {publication ? <>
+        <p className="publication-summary" aria-live="polite">{publication.postCount.toLocaleString()} posts across {publication.size.toLocaleString()} indices. Snapshot version {publication.version}.</p>
+        <div className="published-scroll" tabIndex={0} role="region" aria-label="All published indices and posts">
+          <table className="published-table">
+            <thead><tr><th scope="col">Index</th><th scope="col">Post</th></tr></thead>
+            <tbody>{publication.posts.map(post => <tr key={post.index}>
+              <th scope="row">{post.index}</th>
+              <td>{post.error ? <span className="configuration-error">{post.error}</span> : post.occupied ?
+                (post.text.length ? <pre className="published-text">{post.text}</pre> : <span className="empty-slot">(empty string)</span>) :
+                <span className="empty-slot">Empty slot</span>}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </> : <p className="publication-placeholder">Click Publish to view every index and its post.</p>}
     </section>
   </main>;
 }

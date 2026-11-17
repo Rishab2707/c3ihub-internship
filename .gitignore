@@ -3,3 +3,5 @@ dist/
 .npm-cache/
 *.log
 .test-tls-*/
+deploy/remote*/
+.test-remote-*/

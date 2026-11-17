@@ -26,7 +26,7 @@ const peerUrl = new URL(process.env.DUORAM_PEER_URL || `${defaultPeerScheme}://1
 const SIZE = Number(process.env.DB_SIZE || DEFAULT_DB_SIZE);
 if (!Number.isSafeInteger(SIZE) || SIZE < 2 || SIZE > 16384 || (SIZE & (SIZE - 1)) !== 0) throw new Error('DB_SIZE must be a power of two from 2 to 16384');
 const DOMAIN_BITS = Math.max(1, Math.ceil(Math.log2(SIZE)));
-const PROTOCOL_WIRE_VERSION = 'duoram-three-party-blinded-aes-block-v15';
+const PROTOCOL_WIRE_VERSION = 'duoram-three-party-blinded-aes-block-v16';
 let preprocessingMode = process.env.DUORAM_PREPROCESSING_MODE || 'dealer';
 if (!['dealer', 'ot'].includes(preprocessingMode)) throw new Error('DUORAM_PREPROCESSING_MODE must be dealer or ot');
 const INSTANCE_ID = randomUUID();
@@ -59,7 +59,17 @@ const testOnlyLocalOverride = process.env.NODE_ENV === 'test' &&
   process.env.DUORAM_TEST_ENABLE_ORAM === '1' &&
   loopbackHosts.includes(listenHost) && loopbackHosts.includes(peerUrl.hostname) &&
   (peerUrl.protocol === 'http:' || securePeerTransport);
-const ENABLED = (PROTOCOL_VALIDATED || testOnlyLocalOverride) &&
+// Explicit opt-in for remote research deployments; this does not mark the
+// protocol validated. Both server-to-server channels must use verified TLS.
+const researchMode = process.env.DUORAM_RESEARCH_MODE === '1';
+if (researchMode) {
+  const helperUrl = new URL(process.env.DUORAM_DEALER_URL || 'http://127.0.0.1:4103');
+  if (!securePeerTransport || helperUrl.protocol !== 'https:') throw new Error('Research deployment requires HTTPS for peers and helper');
+  if (!PEER_TOKEN_VALID || !/^[0-9a-f]{64}$/i.test(process.env[role === 'a' ? 'DUORAM_DEALER_TOKEN_A' : 'DUORAM_DEALER_TOKEN_B'] || '')) {
+    throw new Error('Research deployment requires the peer token and this party\'s private helper token');
+  }
+}
+const ENABLED = (PROTOCOL_VALIDATED || testOnlyLocalOverride || researchMode) &&
   process.env.ENABLE_ONLINE_ORAM === '1' && PEER_TOKEN_VALID &&
   (securePeerTransport || testOnlyLocalOverride);
 let protocolFault = false;
@@ -75,6 +85,9 @@ function closeRuntimeGate(error) {
 
 // A hardcoded zero database. Each party initially owns a zero XOR share.
 const databaseShare = new Uint8Array(SIZE * BLOCK_BYTES);
+// Explicit publication is a separate plaintext snapshot. MPC reads/writes
+// continue to use databaseShare, blindShare and peerBlindedShare exclusively.
+let publishedSnapshot = null;
 // Public-zero initial state: blinded copies and helper blinds start at zero.
 const blindShare = new Uint8Array(SIZE * BLOCK_BYTES);
 const peerBlindedShare = new Uint8Array(SIZE * BLOCK_BYTES);
@@ -184,6 +197,8 @@ async function sendPeer(path, payload) {
     }, incoming => {
       const chunks = [];
       let size = 0;
+      incoming.on('error', reject);
+      incoming.on('aborted', () => reject(new Error('Peer response was interrupted')));
       incoming.on('data', chunk => {
         size += chunk.length;
         if (size > 64_000_000) {
@@ -263,6 +278,40 @@ function commitLocalState(result) {
   peerBlindedShare.set(result.updatedPeerBlindedShare);
   blindVersion++;
   delete result.updatedDatabaseShare; delete result.updatedBlindShare; delete result.updatedPeerBlindedShare;
+}
+
+function decodeDatabaseShare(encoded) {
+  if (typeof encoded !== 'string' || encoded.length !== SIZE * BLOCK_BYTES * 2 || !/^[0-9a-f]+$/.test(encoded)) {
+    throw new Error('Invalid publication database share');
+  }
+  return Buffer.from(encoded, 'hex');
+}
+
+function reconstructPublication(metadata, ownShare, peerShare) {
+  const data = Buffer.from(ownShare);
+  for (let i = 0; i < data.length; i++) data[i] ^= peerShare[i];
+  return { ...metadata, data, digest: createHash('sha256').update(data).digest('hex') };
+}
+
+function publicationResponse(snapshot) {
+  return { publicationId: snapshot.publicationId, createdAt: snapshot.createdAt, version: snapshot.version,
+    size: SIZE, blockBits: BLOCK_BITS, databaseBits: SIZE * BLOCK_BITS,
+    encoding: 'hex', digest: snapshot.digest, database: snapshot.data.toString('hex') };
+}
+
+async function publishDatabase() {
+  const ownShare = Buffer.from(databaseShare);
+  const metadata = { publicationId: randomUUID(), createdAt: new Date().toISOString(), version: blindVersion };
+  const peer = await sendPeer('/internal/publish/exchange', {
+    ...metadata, protocolVersion: PROTOCOL_WIRE_VERSION, databaseSize: SIZE, blockBits: BLOCK_BITS,
+    databaseShare: ownShare.toString('hex'),
+  });
+  if (peer.publicationId !== metadata.publicationId || peer.version !== metadata.version ||
+      peer.databaseSize !== SIZE || peer.blockBits !== BLOCK_BITS) throw new Error('Publication response mismatch');
+  const snapshot = reconstructPublication(metadata, ownShare, decodeDatabaseShare(peer.databaseShare));
+  if (snapshot.digest !== peer.digest) throw new Error('Reconstructed publication digests disagree');
+  publishedSnapshot = snapshot;
+  return publicationResponse(snapshot);
 }
 
 async function getInitiatorOtContexts() {
@@ -437,6 +486,8 @@ const requestHandler = async (req, res) => {
         domainBits: DOMAIN_BITS,
         ready: true,
         secureOram: false,
+        protocolValidated: PROTOCOL_VALIDATED,
+        researchMode,
         operationsEnabled: operationsEnabled(),
         restartRequired: protocolFault,
         securePeerTransport,
@@ -451,6 +502,22 @@ const requestHandler = async (req, res) => {
           error: role === 'a' ? preprocessingError : null,
         },
       });
+    }
+
+    if (req.method === 'POST' && req.url === '/api/publish') {
+      if (role !== 'a' || !operationsEnabled()) return json(res, 501, { error: 'Publishing requires enabled server A' });
+      await parseBody(req);
+      // Same queue as reads/writes: neither share can change during exchange.
+      return await enqueueClientOperation(res, async () => {
+        if (!operationsEnabled()) return json(res, 503, { error: 'Restart the servers' });
+        return json(res, 200, await publishDatabase());
+      });
+    }
+
+    if (req.method === 'GET' && req.url === '/api/published') {
+      if (!ENABLED) return json(res, 501, { error: 'Publishing is disabled' });
+      if (!publishedSnapshot) return json(res, 404, { error: 'No database has been published yet' });
+      return json(res, 200, publicationResponse(publishedSnapshot));
     }
 
     if (req.method === 'POST' && req.url === '/api/preprocessing/mode') {
@@ -560,6 +627,20 @@ const requestHandler = async (req, res) => {
       if (!operationsEnabled()) return json(res, 501, { error: 'Secure operations are disabled', restartRequired: protocolFault });
       requirePeerInstance(req.headers['x-duoram-peer-instance']);
       const body = await parseBody(req);
+
+      if (role === 'b' && req.url === '/internal/publish/exchange') {
+        if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS ||
+            body.version !== blindVersion || !validSessionId(body.publicationId) ||
+            typeof body.createdAt !== 'string' || !Number.isFinite(Date.parse(body.createdAt)) || stagedDatabaseShares.size !== 0) {
+          return json(res, 409, { error: 'Publication state or configuration mismatch' });
+        }
+        const ownShare = Buffer.from(databaseShare);
+        const snapshot = reconstructPublication({ publicationId: body.publicationId, createdAt: body.createdAt, version: body.version },
+          ownShare, decodeDatabaseShare(body.databaseShare));
+        publishedSnapshot = snapshot;
+        return json(res, 200, { publicationId: snapshot.publicationId, version: snapshot.version,
+          databaseSize: SIZE, blockBits: BLOCK_BITS, digest: snapshot.digest, databaseShare: ownShare.toString('hex') });
+      }
 
       if (role === 'b' && req.url === '/internal/peer/check') {
         if (body.protocolVersion !== PROTOCOL_WIRE_VERSION || body.databaseSize !== SIZE || body.blockBits !== BLOCK_BITS || body.domainBits !== DOMAIN_BITS) {
