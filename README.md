@@ -54,14 +54,16 @@ Private reads/writes target the one-passive-corrupted-party, no-collusion model.
 
 | Role | Machine | Port |
 | --- | --- | ---: |
-| Server A | Ubuntu: 172.27.21.172 | 4101 |
-| Server B | Ubuntu: 172.27.21.173 | 4102 |
+| Server A | Ubuntu: 192.0.2.10 | 4101 |
+| Server B | Ubuntu: 192.0.2.11 | 4102 |
 | Helper | Windows laptop: LAPTOP_IP | 4103 |
 | React frontend | Same Windows laptop | 5173 |
 
 Use the laptop's LAN/VPN IPv4 address that both Ubuntu servers can reach. The browser connects directly to both Ubuntu servers. The helper remains on the laptop in both preprocessing modes and must stay in a separate trust boundary from A and B.
 
-The commands below use Windows project path `C:\IIT Kanpur\Thesis\c3ihub` and Ubuntu project path `~/c3ihub/c3ihub-internship`. Adjust paths and the example SSH username `rishabh` if necessary. Use the same project version on all machines.
+The server addresses `192.0.2.10` and `192.0.2.11` are documentation examples. Replace them throughout the commands with your actual server IP addresses. `LAPTOP_IP` represents your reachable laptop address.
+
+The commands below use Windows project path `C:\projects\duoram` and Ubuntu project path `~/projects/duoram`. Adjust paths and the example SSH username `deployuser` if necessary. Use the same project version on all machines.
 
 ### 1. Install project dependencies
 
@@ -70,14 +72,14 @@ Use Node.js 24 with npm on all machines. The Windows setup machine also needs th
 **Windows laptop:**
 
 ```powershell
-Set-Location -LiteralPath 'C:\IIT Kanpur\Thesis\c3ihub'
+Set-Location -LiteralPath 'C:\projects\duoram'
 npm.cmd ci --include=dev
 ```
 
 **Each Ubuntu server:**
 
 ```bash
-cd ~/c3ihub/c3ihub-internship
+cd ~/projects/duoram
 npm ci --include=dev
 ```
 
@@ -88,7 +90,7 @@ Set DUORAM_OPENSSL to your installed Windows OpenSSL path. Enter the reachable l
 ```powershell
 $env:DUORAM_OPENSSL = 'C:\Program Files\OpenSSL-Win64\bin\openssl.exe'
 $duoramHelperIp = Read-Host 'Laptop LAN/VPN IPv4 reachable from both servers'
-npm.cmd run setup:remote -- --a-ip 172.27.21.172 --b-ip 172.27.21.173 --helper-ip "$duoramHelperIp" --client-ip "$duoramHelperIp"
+npm.cmd run setup:remote -- --a-ip 192.0.2.10 --b-ip 192.0.2.11 --helper-ip "$duoramHelperIp" --client-ip "$duoramHelperIp"
 ```
 
 The generator creates matching environment files, separate TLS certificates and per-party authentication tokens in `deploy/remote/`. Generate once and distribute that set; independently generated sets will not authenticate with each other. Existing credentials are not overwritten. Certificates expire after 30 days.
@@ -98,10 +100,10 @@ The generator creates matching environment files, separate TLS certificates and 
 Run in the same laptop PowerShell window:
 
 ```powershell
-ssh rishabh@172.27.21.172 "mkdir -p ~/c3ihub/c3ihub-internship/deploy/remote"
-ssh rishabh@172.27.21.173 "mkdir -p ~/c3ihub/c3ihub-internship/deploy/remote"
-scp -r .\deploy\remote\a "rishabh@172.27.21.172:c3ihub/c3ihub-internship/deploy/remote/"
-scp -r .\deploy\remote\b "rishabh@172.27.21.173:c3ihub/c3ihub-internship/deploy/remote/"
+ssh deployuser@192.0.2.10 "mkdir -p ~/projects/duoram/deploy/remote"
+ssh deployuser@192.0.2.11 "mkdir -p ~/projects/duoram/deploy/remote"
+scp -r .\deploy\remote\a "deployuser@192.0.2.10:projects/duoram/deploy/remote/"
+scp -r .\deploy\remote\b "deployuser@192.0.2.11:projects/duoram/deploy/remote/"
 ```
 
 The laptop uses the `helper/`, `client/` and `check/` folders. Keep the CA signing key in `offline-ca/` and the extra A/B private credential copies offline when operating the helper. The frontend configuration contains public endpoint URLs, not backend authentication tokens.
@@ -111,7 +113,7 @@ Allow connections from the laptop to A:4101 and B:4102, between the database ser
 If Windows Firewall blocks incoming helper connections, run this once in **Administrator PowerShell**:
 
 ```powershell
-New-NetFirewallRule -DisplayName 'DUORAM helper 4103' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 4103 -RemoteAddress 172.27.21.172,172.27.21.173 -Profile Any
+New-NetFirewallRule -DisplayName 'DUORAM helper 4103' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 4103 -RemoteAddress 192.0.2.10,192.0.2.11 -Profile Any
 ```
 
 If additional computers will open the frontend, also allow those clients to reach laptop:5173.
@@ -123,21 +125,21 @@ Keep each command running in its own terminal.
 **First, Windows laptop / helper:**
 
 ```powershell
-Set-Location -LiteralPath 'C:\IIT Kanpur\Thesis\c3ihub'
+Set-Location -LiteralPath 'C:\projects\duoram'
 npm.cmd run remote:helper
 ```
 
-**Second, Ubuntu B (172.27.21.173):**
+**Second, Ubuntu B (192.0.2.11):**
 
 ```bash
-cd ~/c3ihub/c3ihub-internship
+cd ~/projects/duoram
 npm run remote:b
 ```
 
-**Third, Ubuntu A (172.27.21.172):**
+**Third, Ubuntu A (192.0.2.10):**
 
 ```bash
-cd ~/c3ihub/c3ihub-internship
+cd ~/projects/duoram
 npm run remote:a
 ```
 
@@ -148,7 +150,7 @@ Each launcher loads its assigned `server.env`. Use clean terminals because pre-e
 In another laptop PowerShell terminal:
 
 ```powershell
-Set-Location -LiteralPath 'C:\IIT Kanpur\Thesis\c3ihub'
+Set-Location -LiteralPath 'C:\projects\duoram'
 certutil.exe -user -addstore Root .\deploy\remote\check\ca.pem
 npm.cmd run remote:client:build
 npm.cmd run remote:client
@@ -156,7 +158,7 @@ npm.cmd run remote:client
 
 The certificate import is a one-time step for the generated CA. A browser with its own certificate store may need the same CA imported there.
 
-Open **https://LAPTOP_IP:5173**, using the IP entered during setup. The frontend build embeds A's URL `https://172.27.21.172:4101` and B's URL `https://172.27.21.173:4102`. Rebuild the frontend whenever these URLs change.
+Open **https://LAPTOP_IP:5173**, using the IP entered during setup. The frontend build embeds A's URL `https://192.0.2.10:4101` and B's URL `https://192.0.2.11:4102`. Rebuild the frontend whenever these URLs change.
 
 The remote helper launcher runs only the helper, and the frontend launcher serves only the built React files. `npm run demo` and `npm run dev` are separate single-machine launchers that start A and B locally; use the `remote:*` commands above for this deployment.
 
