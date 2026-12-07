@@ -287,61 +287,13 @@ function App() {
     }
   }
 
-  return <main className="shell">
-    <header><div className="eyebrow">DUORAM · THREE PARTY BLINDED READS</div><h1>Oblivious text store</h1><p className="intro">Read or post ASCII text at a private index. Each slot accepts one post; its contents cannot be replaced.</p></header>
-    <section className="card">
-      <div className="status"><span className={enabled ? 'dot online' : 'dot'} />{status}</div>
-      <dl className="database-overview" aria-label="Database size and prepared DPF queue">
-        <div>
-          <dt>Database size</dt>
-          <dd>{databaseOverview ? `${databaseOverview.totalBits.toLocaleString()} bits` : '--'}</dd>
-          <small>Logical XOR-shared database</small>
-        </div>
-        <div>
-          <dt>Number of slots</dt>
-          <dd>{databaseOverview ? databaseOverview.slots.toLocaleString() : '--'}</dd>
-          <small>One post per slot</small>
-        </div>
-        <div>
-          <dt>Slot size</dt>
-          <dd>{databaseOverview ? `${databaseOverview.slotBits.toLocaleString()} bits` : '--'}</dd>
-          <small>Includes text and metadata</small>
-        </div>
-        <div>
-          <dt>Prepared DPF queue</dt>
-          <dd aria-live="polite">{preprocessingQueue ? `${preprocessingQueue.ready} / ${preprocessingQueue.capacity} ready sets` : '--'}</dd>
-          <small>{preprocessingQueue ? `${preprocessingQueue.ready * 3} random DPFs${preprocessingQueue.pending ? ' / preparing next set' : ''}` : 'Waiting for server status'}</small>
-        </div>
-      </dl>
-      <p className="queue-note">One prepared set serves one access and contains 3 random DPFs. Counts update with server status.</p>
-      <div className="configuration-panel">
-        <h2>Database configuration</h2>
-        <div className="configuration-fields">
-          <label>Database size (bits)
-            <select value={draftDatabaseExponent} disabled={!controlAvailable || busy || switching || resetting || publishing} onChange={event => setDraftDatabaseExponent(Number(event.target.value))}>
-              {DATABASE_BIT_EXPONENTS.map(exponent => <option key={exponent} value={exponent}>2^{exponent} = {(2 ** exponent).toLocaleString()} bits</option>)}
-            </select>
-          </label>
-          <label>Slot size (bits)
-            <select value={draftSlotBits} disabled={!controlAvailable || busy || switching || resetting || publishing} onChange={event => setDraftSlotBits(Number(event.target.value))}>
-              {SLOT_BIT_OPTIONS.map(bits => <option key={bits} value={bits}>{bits.toLocaleString()} bits</option>)}
-            </select>
-          </label>
-        </div>
-        <p className="configuration-preview">Selected sizes: {((2 ** draftDatabaseExponent) / draftSlotBits).toLocaleString()} slots, up to {draftSlotBits / 8 - 2} ASCII characters per post.</p>
-        <button className="secondary" disabled={!controlAvailable || busy || switching || resetting || publishing} onClick={applyConfiguration}>{resetting ? 'Restarting all parties...' : 'Apply sizes and restart'}</button>
-        <p className="note">Applying sizes starts a new empty dataset for every client and restarts A, B and the helper. Normal restarts preserve saved posts. Slots = database bits / slot bits.</p>
-        {!CONTROL && <p className="note">Start with npm run demo to enable size controls.</p>}
-        {configurationError && <p className="configuration-error" role="alert">{configurationError}</p>}
-      </div>
-      <div className="preprocessing-mode">
-        <button className="secondary" aria-pressed={preprocessingMode === 'ot'} disabled={!canSwitch || busy || switching || resetting || publishing} onClick={switchPreprocessing}>
-          {switching ? 'Switching DPF preprocessing...' : `DPF preprocessing: ${preprocessingMode === 'dealer' ? 'Third-party triples' : 'OT based triples'}`}
-        </button>
-        <p className="note">Click to use {preprocessingMode === 'dealer' ? 'OT based triples' : 'third-party triples'} for DPF generation and the write-once check. The helper participates in blinded reads in both modes. Switching applies to all clients and preserves stored values.</p>
-      </div>
-      <label>Database index <span>0–{(databaseSize - 1).toLocaleString()}</span><input type="number" min="0" max={databaseSize - 1} value={index} onChange={event => setIndex(event.target.value)} /></label>
-      <label>Post text <span>{value.length}/{maxTextBytes} ASCII characters</span><textarea rows="4" maxLength={maxTextBytes} value={value} onChange={event => setValue(event.target.value)} placeholder="Write a short post..." /></label>
+  return <main className="shell twitter-shell">
+    <header className="brand-header"><div className="brand-mark">𝕏</div><div><div className="eyebrow">ANONYMOUS TWITTER</div><h1>Post without a profile</h1><p className="intro">Write once to an index, or read what is stored there.</p></div></header>
+    <div className="twitter-layout"><div className="timeline-column">
+    <section className="card composer-card">
+      <div className="composer-title"><span className="avatar">A</span><h2>What’s happening?</h2></div>
+      <label className="index-label">Index <span>0–{(databaseSize - 1).toLocaleString()}</span><input type="number" min="0" max={databaseSize - 1} value={index} onChange={event => setIndex(event.target.value)} /></label>
+      <label>Post <span>{value.length}/{maxTextBytes}</span><textarea rows="4" maxLength={maxTextBytes} value={value} onChange={event => setValue(event.target.value)} placeholder="Write an anonymous post..." /></label>
       <div className="actions"><button disabled={!enabled || busy || switching || resetting || publishing} onClick={() => run('access')}>{busy ? 'Working…' : 'Read text'}</button><button className="secondary" disabled={!enabled || busy || switching || resetting || publishing} onClick={() => run('insert')}>Write once</button></div>
       {result && <div className={`result ${result.error ? 'error' : ''}`}>{result.error || <><strong>{result.operation} complete</strong><div className="post-result">Slot {result.index}: {result.empty ? 'empty (never written)' : <pre className="post-text">{result.value || '(empty string)'}</pre>}</div></>}</div>}
     </section>
@@ -350,7 +302,6 @@ function App() {
         <h2 id="publication-title">Published posts</h2>
         <button disabled={!canSwitch || busy || switching || resetting || publishing} onClick={publish}>{publishing ? 'Publishing...' : 'Publish'}</button>
       </div>
-      <p className="note">Publish shares all current posts with both servers and displays a snapshot here. Reads and writes continue on the XOR-shared database. Publish again to include later posts. The last published snapshot is saved and restored after restart.</p>
       {publishError && <p className="configuration-error" role="alert">{publishError}</p>}
       {publication ? <>
         <p className="publication-summary" aria-live="polite">{publication.postCount.toLocaleString()} posts across {publication.size.toLocaleString()} indices. Snapshot version {publication.version}.</p>
@@ -367,6 +318,7 @@ function App() {
         </div>
       </> : <p className="publication-placeholder">Click Publish to view every index and its post.</p>}
     </section>
+    </div><aside className="stats-card"><h2>Servers</h2><div className="server-status"><span className={enabled ? 'dot online' : 'dot'} />{enabled ? 'Both servers ready' : status}</div><p className="next-access">{preprocessingQueue?.ready ? 'Next access prepared' : 'Preparing next access'}</p><h2 className="preprocessing-heading">Preprocessing</h2><div className="stat-value" aria-live="polite">{preprocessingQueue ? preprocessingQueue.ready : '--'}<span> / {preprocessingQueue?.capacity ?? '--'}</span></div><p>prepared items</p></aside></div>
   </main>;
 }
 
